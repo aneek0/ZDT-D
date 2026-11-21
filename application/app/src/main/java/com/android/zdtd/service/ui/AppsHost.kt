@@ -19,6 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalContext
@@ -107,6 +108,10 @@ fun AppsHost(
 
   val listState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
 
+  // Keep each nested screen's saveable state alive while the user moves through
+  // the Apps section, so returning to a program/profile restores what was open.
+  val stateHolder = rememberSaveableStateHolder()
+
   LaunchedEffect(Unit) {
     actions.refreshOptionalTools()
   }
@@ -184,6 +189,7 @@ fun AppsHost(
     },
     label = "appsRouteTransition",
   ) { r ->
+    stateHolder.SaveableStateProvider(key = r.stateKey()) {
     when (r) {
       AppsRoute.List -> AppsListScreen(
         programs = programs,
@@ -247,6 +253,9 @@ fun AppsHost(
             profileId = r.profileId,
             viewModel = vpsViewModel,
             actions = actions,
+            singBoxLxInstalled = singBoxLx.installed,
+            singBoxLxStatusResolved = singBoxLx.statusResolved,
+            onOpenOptionalTools = onOpenOptionalTools,
             topContentPadding = topContentPadding,
             bottomContentPadding = bottomContentPadding,
           )
@@ -478,6 +487,7 @@ fun AppsHost(
         )
       }
       else -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Text(stringResource(R.string.apps_host_unknown_route)) }
+    }
     }
   }
 }

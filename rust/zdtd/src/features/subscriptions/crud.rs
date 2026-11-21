@@ -2,7 +2,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::{header::{HeaderName, HeaderValue}, Url};
 use serde_json::{json, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use std::{fs};
+use std::{fs, path::{Component, Path, PathBuf}};
 
 use super::model::*;
 use super::storage::*;
@@ -10,6 +10,71 @@ use super::render::*;
 use super::import::*;
 use super::provider::*;
 use super::worker::*;
+
+/// Parse a pasted subscription body with the exact production parser, without
+/// creating or fetching anything. Used by the Add dialog preview so the preview
+/// cannot diverge from what the background refresh will actually store.
+pub fn preview_subscription_content(content: &str) -> Result<JsonValue> {
+    let text = content.trim();
+    if text.is_empty() { bail!("content is empty"); }
+    if text.len() > 4 * 1024 * 1024 { bail!("content is too large"); }
+    let item = Subscription {
+        id: "preview".to_string(),
+        name: "preview".to_string(),
+        url: "http://localhost/".to_string(),
+        kind: default_kind(),
+        target_path: String::new(),
+        enabled: true,
+        basic_enabled: false,
+        basic_username: String::new(),
+        basic_password: String::new(),
+        hwid_enabled: false,
+        hwid: String::new(),
+        hwid_mode: "header".to_string(),
+        user_agent: String::new(),
+        send_device_headers: false,
+        device_locale: String::new(),
+        device_os: "Android".to_string(),
+        os_version: String::new(),
+        device_model: String::new(),
+        custom_headers: Default::default(),
+        use_remote_interval: false,
+        update_interval_minutes: 0,
+        created_at: 0,
+        modified_at: 0,
+    };
+    let nodes = super::parse::parse_subscription_nodes(&item, text)?;
+    Ok(json!({"ok": true, "nodes": nodes}))
+}
+
+/// Validate a file-subscription destination. Only regular text files under
+/// the module's strategic directory are accepted; traversal and symlinks are
+/// rejected so a subscription can never write outside that tree.
+pub(super) fn validate_file_target_path(raw: &str) -> Result<PathBuf> {
+    let raw = raw.trim();
+    if raw.is_empty() { bail!("target path is empty"); }
+    let path = Path::new(raw);
+    let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "txt" | "json" | "toml" | "yaml" | "yml" | "conf" | "list" | "lst") {
+        bail!("target must be a text file (.txt, .json, .toml, .yaml, .yml, .conf, .list, .lst)");
+    }
+    let root = Path::new(FILE_TARGET_ROOT);
+    let candidate = if path.is_absolute() { path.to_path_buf() } else { root.join(path) };
+    let rel = candidate.strip_prefix(root)
+        .map_err(|_| anyhow::anyhow!("target must be inside {FILE_TARGET_ROOT}"))?;
+    if rel.as_os_str().is_empty() { bail!("target must be a file"); }
+    let mut current = root.to_path_buf();
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => current.push(part),
+            _ => bail!("invalid target path"),
+        }
+        if let Ok(meta) = fs::symlink_metadata(&current) {
+            if meta.file_type().is_symlink() { bail!("symlink in target path is not allowed"); }
+        }
+    }
+    Ok(candidate)
+}
 
 pub(super) fn normalize_input(input: SubscriptionInput) -> Result<SubscriptionInput> {
     let mut i = input;
@@ -52,6 +117,17 @@ pub(super) fn normalize_input(input: SubscriptionInput) -> Result<SubscriptionIn
         let value = i.custom_headers.get(key).map(String::as_str).unwrap_or("");
         HeaderValue::from_str(value).with_context(|| format!("invalid HTTP header value for {key}"))?;
     }
+    i.kind = i.kind.trim().to_ascii_lowercase();
+    if i.kind.is_empty() { i.kind = default_kind(); }
+    if !matches!(i.kind.as_str(), "proxy" | "file") {
+        bail!("unsupported subscription kind");
+    }
+    i.target_path = i.target_path.trim().to_string();
+    if i.kind == "file" {
+        let _ = validate_file_target_path(&i.target_path)?;
+    } else {
+        i.target_path.clear();
+    }
     Ok(i)
 }
 
@@ -79,7 +155,7 @@ pub fn create(input: SubscriptionInput) -> Result<Subscription> {
     }
     let now = now_unix();
     let item = Subscription {
-        id: id.clone(), name: input.name, url: input.url, enabled: input.enabled,
+        id: id.clone(), name: input.name, url: input.url, kind: input.kind, target_path: input.target_path, enabled: input.enabled,
         basic_enabled: input.basic_enabled, basic_username: input.basic_username, basic_password: input.basic_password,
         hwid_enabled: input.hwid_enabled, hwid: input.hwid, hwid_mode: input.hwid_mode,
         user_agent: input.user_agent, send_device_headers: input.send_device_headers,
@@ -101,7 +177,7 @@ pub fn update(id: &str, input: SubscriptionInput) -> Result<Subscription> {
     let mut store = read_store()?;
     let old = store.subscriptions.get(id).cloned().ok_or_else(|| anyhow::anyhow!("subscription not found"))?;
     let item = Subscription {
-        id: id.to_string(), name: input.name, url: input.url, enabled: input.enabled,
+        id: id.to_string(), name: input.name, url: input.url, kind: input.kind, target_path: input.target_path, enabled: input.enabled,
         basic_enabled: input.basic_enabled, basic_username: input.basic_username, basic_password: input.basic_password,
         hwid_enabled: input.hwid_enabled, hwid: input.hwid, hwid_mode: input.hwid_mode,
         user_agent: input.user_agent, send_device_headers: input.send_device_headers,
@@ -169,6 +245,8 @@ pub fn list_view() -> Result<JsonValue> {
             "id": item.id,
             "name": item.name,
             "url": item.url,
+            "kind": item.kind,
+            "target_path": item.target_path,
             "enabled": item.enabled,
             "basic_enabled": item.basic_enabled,
             "hwid_enabled": item.hwid_enabled,
@@ -277,3 +355,45 @@ pub(super) fn ensure_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+  use super::preview_subscription_content;
+
+  #[test]
+  fn previews_xray_json_outbounds() {
+    let raw = r#"{
+      "outbounds": [
+        {
+          "protocol": "vless",
+          "tag": "hk-01",
+          "settings": {
+            "vnext": [{
+              "address": "example.com",
+              "port": 443,
+              "users": [{"id": "uuid-1", "encryption": "none", "flow": "xtls-rprx-vision"}]
+            }]
+          },
+          "streamSettings": {
+            "network": "ws",
+            "security": "tls",
+            "tlsSettings": {"serverName": "example.com"},
+            "wsSettings": {"path": "/ws", "headers": {"Host": "example.com"}}
+          }
+        }
+      ]
+    }"#;
+    let result = preview_subscription_content(raw).expect("xray json should parse");
+    let nodes = result.get("nodes").and_then(|v| v.as_array()).expect("nodes array");
+    assert_eq!(nodes.len(), 1);
+    let node = &nodes[0];
+    assert_eq!(node.get("protocol").and_then(|v| v.as_str()), Some("vless"));
+    assert_eq!(node.get("name").and_then(|v| v.as_str()), Some("hk-01"));
+    assert_eq!(node.get("server").and_then(|v| v.as_str()), Some("example.com"));
+    assert_eq!(node.get("port").and_then(|v| v.as_u64()), Some(443));
+    let targets = node.get("targets").and_then(|v| v.as_array()).expect("targets");
+    let names: Vec<&str> = targets.iter().filter_map(|v| v.as_str()).collect();
+    assert!(names.contains(&"sing-box"));
+    assert!(names.contains(&"sing-box-lx"));
+  }
+}

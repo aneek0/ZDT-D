@@ -137,10 +137,6 @@ private const val REMOTE_CONTROL_FEATURE_ENABLED = false
 // Remote control is intentionally hidden/disabled for now: the feature is not stable yet.
 // Keep the implementation in the tree so it can be restored and continued later.
 
-private fun supportsArm64ToolUpdates(): Boolean {
-  return Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }
-}
-
 @Composable
 fun ZdtdApp(
   rootState: RootState,
@@ -1181,7 +1177,6 @@ private fun MainShell(
   val internalOnOpenVpsProfile: (String, String, String) -> Unit = { serverId, serviceId, profileId -> appsRoute = AppsRoute.VpsProfile(serverId, serviceId, profileId) }
   var showLogs by remember { mutableStateOf(false) }
   var showBackup by remember { mutableStateOf(false) }
-  var showProgramUpdates by remember { mutableStateOf(false) }
   var showDeleteModule by remember { mutableStateOf(false) }
   var showDeleteModuleNext by remember { mutableStateOf(false) }
   var showSettings by remember { mutableStateOf(false) }
@@ -1197,8 +1192,8 @@ private fun MainShell(
   // - If logs sheet is open -> close it
   val ctx = LocalContext.current
   val activity = ctx as? Activity
-  val handleBack = remember(tab, appsRoute, showLogs, showBackup, showProgramUpdates, showSettings, showDeleteModule, showDeleteModuleNext, showWorldMapPrompt, programLogsTarget) {
-    tab != Tab.HOME || showLogs || showBackup || showProgramUpdates || showSettings || showDeleteModule || showDeleteModuleNext || showWorldMapPrompt || programLogsTarget != null || (tab == Tab.APPS && appsRoute != AppsRoute.List)
+  val handleBack = remember(tab, appsRoute, showLogs, showBackup, showSettings, showDeleteModule, showDeleteModuleNext, showWorldMapPrompt, programLogsTarget) {
+    tab != Tab.HOME || showLogs || showBackup || showSettings || showDeleteModule || showDeleteModuleNext || showWorldMapPrompt || programLogsTarget != null || (tab == Tab.APPS && appsRoute != AppsRoute.List)
   }
   BackHandler(enabled = handleBack) {
     if (showDeleteModuleNext) {
@@ -1219,10 +1214,6 @@ private fun MainShell(
     }
     if (showSettings) {
       settingsCloseRequested = true
-      return@BackHandler
-    }
-    if (showProgramUpdates) {
-      showProgramUpdates = false
       return@BackHandler
     }
     if (showBackup) {
@@ -1267,7 +1258,6 @@ private fun MainShell(
   val christmasScreenVisible = christmasBaseScreen &&
     !showLogs &&
     !showBackup &&
-    !showProgramUpdates &&
     !showSettings &&
     !showDeleteModule &&
     !showDeleteModuleNext &&
@@ -1390,20 +1380,6 @@ private fun MainShell(
     BackupDialog(
       state = backup,
       onDismiss = { showBackup = false },
-      actions = actions,
-    )
-  }
-
-  if (showProgramUpdates) {
-    val pu by programUpdatesFlow.collectAsStateWithLifecycle()
-    LaunchedEffect(Unit) {
-      actions.refreshOptionalTools()
-    }
-    ProgramUpdatesDialog(
-      state = pu,
-      installedComponentIds = uiState.components.asSequence().filter { it.installed }.map { it.id }.toSet(),
-      componentsResolved = uiState.componentsResolved,
-      onDismiss = { showProgramUpdates = false },
       actions = actions,
     )
   }
@@ -1695,10 +1671,6 @@ private fun MainShell(
             if (target == null) showLogs = true else programLogsTarget = target
           },
           onOpenBackup = { showBackup = true },
-          onOpenProgramUpdates = {
-            showProgramUpdates = true
-            actions.resetProgramUpdatesUi()
-          },
           onOpenSettings = {
             settingsCloseRequested = false
             showSettings = true
@@ -1800,10 +1772,6 @@ private fun MainShell(
             if (target == null) showLogs = true else programLogsTarget = target
           },
           onOpenBackup = { showBackup = true },
-          onOpenProgramUpdates = {
-            showProgramUpdates = true
-            actions.resetProgramUpdatesUi()
-          },
           onOpenSettings = {
             settingsCloseRequested = false
             showSettings = true
@@ -1857,7 +1825,13 @@ private fun MainShell(
 
     }
 
-    if (showSettings) {
+    AnimatedVisibility(
+      visible = showSettings,
+      enter = fadeIn(tween(durationMillis = 180)) +
+        slideInHorizontally(tween(durationMillis = 240)) { it / 8 },
+      exit = fadeOut(tween(durationMillis = 140)) +
+        slideOutHorizontally(tween(durationMillis = 180)) { it / 8 },
+    ) {
       Box(
         modifier = Modifier
           .fillMaxSize()
@@ -1911,7 +1885,6 @@ private fun LandscapeShellContent(
   programLogTarget: ProgramLogTarget?,
   onOpenLogs: (ProgramLogTarget?) -> Unit,
   onOpenBackup: () -> Unit,
-  onOpenProgramUpdates: () -> Unit,
   onOpenSettings: () -> Unit,
   onOpenRemoteSetup: () -> Unit,
   remoteTargetName: String,
@@ -2002,7 +1975,6 @@ private fun LandscapeShellContent(
       programLogTarget = programLogTarget,
       onOpenLogs = onOpenLogs,
       onOpenBackup = onOpenBackup,
-      onOpenProgramUpdates = onOpenProgramUpdates,
       onOpenSettings = onOpenSettings,
       onOpenRemoteSetup = onOpenRemoteSetup,
       remoteTargetName = remoteTargetName,
@@ -2307,7 +2279,6 @@ private fun FloatingTopBarCard(
   programLogTarget: ProgramLogTarget?,
   onOpenLogs: (ProgramLogTarget?) -> Unit,
   onOpenBackup: () -> Unit,
-  onOpenProgramUpdates: () -> Unit,
   onOpenSettings: () -> Unit,
   onOpenRemoteSetup: () -> Unit,
   remoteTargetName: String,
@@ -2363,7 +2334,6 @@ private fun FloatingTopBarCard(
             programLogTarget = programLogTarget,
             onOpenLogs = onOpenLogs,
             onOpenBackup = onOpenBackup,
-            onOpenProgramUpdates = onOpenProgramUpdates,
             onOpenSettings = onOpenSettings,
             onOpenRemoteSetup = onOpenRemoteSetup,
           )
@@ -2519,7 +2489,6 @@ private fun LandscapeQuickActions(
   programLogTarget: ProgramLogTarget?,
   onOpenLogs: (ProgramLogTarget?) -> Unit,
   onOpenBackup: () -> Unit,
-  onOpenProgramUpdates: () -> Unit,
   onOpenSettings: () -> Unit,
   onOpenRemoteSetup: () -> Unit,
   remoteTargetName: String,
@@ -2545,15 +2514,6 @@ private fun LandscapeQuickActions(
         }
         IconButton(onClick = { onOpenSettings() }, modifier = Modifier.size(44.dp)) {
           Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.cd_settings), modifier = Modifier.size(26.dp))
-        }
-        if (supportsArm64ToolUpdates()) {
-          IconButton(onClick = { onOpenProgramUpdates() }, modifier = Modifier.size(44.dp)) {
-            Icon(
-              painter = painterResource(R.drawable.ic_program_updates_custom),
-              contentDescription = stringResource(R.string.cd_program_updates),
-              modifier = Modifier.size(26.dp),
-            )
-          }
         }
         IconButton(onClick = { onOpenBackup() }, modifier = Modifier.size(44.dp)) {
           Icon(Icons.Filled.CloudDownload, contentDescription = stringResource(R.string.cd_backup), modifier = Modifier.size(26.dp))
@@ -2746,36 +2706,6 @@ private fun RootSettingsScreen(
     )
   }
 
-  if (landscapeControl) {
-    LandscapeSettingsShelf(onDismiss = onDismiss, loading = loading, content = content)
-  } else {
-    PortraitSettingsShelf(onDismiss = onDismiss, loading = loading, content = content)
-  }
-}
-
-
-@Composable
-private fun PortraitSettingsShelf(
-  onDismiss: () -> Unit,
-  loading: Boolean,
-  content: @Composable () -> Unit,
-) {
-  // Dedicated full-screen settings surface inside the existing app window.
-  SettingsScreen(
-    onDismiss = onDismiss,
-    loading = loading,
-  ) {
-    content()
-  }
-}
-
-@Composable
-private fun LandscapeSettingsShelf(
-  onDismiss: () -> Unit,
-  loading: Boolean,
-  content: @Composable () -> Unit,
-) {
-  // Unified with portrait: same-window full-screen Material 3 settings surface.
   SettingsScreen(
     onDismiss = onDismiss,
     loading = loading,
@@ -2896,7 +2826,6 @@ private fun TopBarActionCluster(
   programLogTarget: ProgramLogTarget?,
   onOpenLogs: (ProgramLogTarget?) -> Unit,
   onOpenBackup: () -> Unit,
-  onOpenProgramUpdates: () -> Unit,
   onOpenSettings: () -> Unit,
   onOpenRemoteSetup: () -> Unit,
 ) {
@@ -2970,16 +2899,6 @@ private fun TopBarActionCluster(
       CollapsingTopBarAction(visible = showFullActions) {
         IconButton(onClick = onOpenBackup) {
           Icon(Icons.Filled.CloudDownload, contentDescription = stringResource(R.string.cd_backup))
-        }
-      }
-      if (supportsArm64ToolUpdates()) {
-        CollapsingTopBarAction(visible = showFullActions) {
-          IconButton(onClick = onOpenProgramUpdates) {
-            Icon(
-              painter = painterResource(R.drawable.ic_program_updates_custom),
-              contentDescription = stringResource(R.string.cd_program_updates),
-            )
-          }
         }
       }
       CollapsingTopBarAction(visible = showFullActions) {

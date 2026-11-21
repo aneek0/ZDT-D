@@ -10,6 +10,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import com.android.zdtd.service.ui.EmptyStateCard
+import com.android.zdtd.service.ui.ScreenIntroHeader
+import com.android.zdtd.service.ui.rememberScreenContentPadding
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -95,6 +98,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -120,7 +124,9 @@ import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.LifecycleStartEffect
 import com.android.zdtd.service.R
 import com.android.zdtd.service.ZdtdActions
+import com.android.zdtd.service.singbox.importer.SingBoxImportTarget
 import com.android.zdtd.service.singbox.importer.SingBoxOneLineImporter
+import com.android.zdtd.service.ui.SingBoxLxInstallRequiredDialog
 import com.android.zdtd.service.vps.VpsAuthType
 import com.android.zdtd.service.vps.VpsClientConfig
 import com.android.zdtd.service.vps.VpsConsoleEntry
@@ -157,7 +163,7 @@ fun VpsServersScreen(
   val metrics by viewModel.metrics.collectAsState()
   val pending by viewModel.pendingProbe.collectAsState()
   val operation by viewModel.operation.collectAsState()
-  var showAdd by remember { mutableStateOf(false) }
+  var showAdd by rememberSaveable { mutableStateOf(false) }
   var deleteTarget by remember { mutableStateOf<VpsServer?>(null) }
 
   LifecycleStartEffect(Unit) {
@@ -231,7 +237,7 @@ fun VpsServersScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(top = topContentPadding + 8.dp, bottom = bottomContentPadding + 14.dp),
+    contentPadding = rememberScreenContentPadding(topContentPadding, bottomContentPadding),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
@@ -273,8 +279,9 @@ fun VpsServerDetailsScreen(
   val serviceLoads by viewModel.serviceLoads.collectAsState()
   val operation by viewModel.operation.collectAsState()
   var removeTarget by remember { mutableStateOf<VpsServiceKind?>(null) }
+  var variantTarget by remember { mutableStateOf<VpsServiceKind?>(null) }
   var logs by remember { mutableStateOf<String?>(null) }
-  var showRebootConfirm by remember { mutableStateOf(false) }
+  var showRebootConfirm by rememberSaveable { mutableStateOf(false) }
 
   LifecycleStartEffect(serverId) {
     viewModel.startServerDetailsMonitoring(serverId)
@@ -312,6 +319,28 @@ fun VpsServerDetailsScreen(
       },
     )
   }
+  variantTarget?.let { kind ->
+    AlertDialog(
+      onDismissRequest = { variantTarget = null },
+      title = { Text(stringResource(R.string.vps_openvpn_variant_title)) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+          Text(stringResource(R.string.vps_openvpn_variant_desc))
+          OutlinedButton(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { viewModel.installService(serverId, kind, "normal"); variantTarget = null },
+          ) { Text(stringResource(R.string.vps_variant_normal)) }
+          Button(
+            modifier = Modifier.fillMaxWidth(),
+            onClick = { viewModel.installService(serverId, kind, "strong"); variantTarget = null },
+          ) { Text(stringResource(R.string.vps_variant_strong)) }
+        }
+      },
+      confirmButton = {},
+      dismissButton = { OutlinedButton(onClick = { variantTarget = null }) { Text(stringResource(R.string.action_cancel)) } },
+    )
+  }
+
   removeTarget?.let { kind ->
     AlertDialog(
       onDismissRequest = { removeTarget = null },
@@ -335,7 +364,7 @@ fun VpsServerDetailsScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(top = topContentPadding + 8.dp, bottom = bottomContentPadding + 14.dp),
+    contentPadding = rememberScreenContentPadding(topContentPadding, bottomContentPadding),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
@@ -371,7 +400,11 @@ fun VpsServerDetailsScreen(
               state = state,
               enabled = currentMetrics.reachability == VpsReachability.ONLINE && currentMetrics.supportedPlatform,
               onOpen = { if (state.installed) onOpenService(kind) },
-              onInstall = { viewModel.installService(serverId, kind) },
+              onInstall = {
+                if (kind == VpsServiceKind.OPENVPN) variantTarget = kind
+                else viewModel.installService(serverId, kind)
+              },
+              onSwitchVariant = { variantTarget = kind },
               onRestart = { viewModel.restartService(serverId, kind) },
               onLogs = { viewModel.loadLogs(serverId, kind, null) { logs = it } },
               onRemove = { removeTarget = kind },
@@ -412,7 +445,7 @@ fun VpsServiceScreen(
     profileLoads[profileKey] ?: VpsLoadState()
   }
   val serverOnline = metricsMap[serverId]?.reachability == VpsReachability.ONLINE
-  var showCreate by remember { mutableStateOf(false) }
+  var showCreate by rememberSaveable { mutableStateOf(false) }
   var deleteTarget by remember { mutableStateOf<VpsServiceProfile?>(null) }
   var logs by remember { mutableStateOf<String?>(null) }
 
@@ -458,7 +491,7 @@ fun VpsServiceScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(top = topContentPadding + 8.dp, bottom = bottomContentPadding + 14.dp),
+    contentPadding = rememberScreenContentPadding(topContentPadding, bottomContentPadding),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
@@ -520,6 +553,9 @@ fun VpsProfileScreen(
   profileId: String,
   viewModel: VpsViewModel,
   actions: ZdtdActions? = null,
+  singBoxLxInstalled: Boolean = false,
+  singBoxLxStatusResolved: Boolean = false,
+  onOpenOptionalTools: (() -> Unit)? = null,
   topContentPadding: Dp = 0.dp,
   bottomContentPadding: Dp = 0.dp,
 ) {
@@ -540,9 +576,10 @@ fun VpsProfileScreen(
   val clientLoad = clientLoads[clientKey] ?: VpsLoadState()
   val contentLoad = combineLoadStates(profileLoad, clientLoad)
   val serverOnline = metricsMap[serverId]?.reachability == VpsReachability.ONLINE
-  var showCreateClient by remember { mutableStateOf(false) }
+  var showCreateClient by rememberSaveable { mutableStateOf(false) }
   var deleteTarget by remember { mutableStateOf<VpsClientConfig?>(null) }
   var snack by remember { mutableStateOf<String?>(null) }
+  var showLxRequired by remember { mutableStateOf(false) }
 
   LaunchedEffect(serverId, kind, profileId) { viewModel.clearConfigResult() }
   LifecycleStartEffect("$serverId:${kind.wireId}:$profileId") {
@@ -604,7 +641,12 @@ fun VpsProfileScreen(
       onOpenExternal = { openConfigExternally(context, result) },
       onImport = {
         if (actions != null) {
-          importConfigIntoZdtd(context, actions, server, profile, result) { message -> snack = message }
+          importConfigIntoZdtd(
+            context, actions, server, profile, result,
+            singBoxLxInstalled = singBoxLxInstalled,
+            singBoxLxStatusResolved = singBoxLxStatusResolved,
+            onLxImportRequired = { showLxRequired = true },
+          ) { message -> snack = message }
         }
       },
     )
@@ -619,9 +661,19 @@ fun VpsProfileScreen(
     )
   }
 
+  if (showLxRequired && onOpenOptionalTools != null) {
+    SingBoxLxInstallRequiredDialog(
+      onDismiss = { showLxRequired = false },
+      onOpenOptionalTools = {
+        showLxRequired = false
+        onOpenOptionalTools()
+      },
+    )
+  }
+
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = PaddingValues(top = topContentPadding + 8.dp, bottom = bottomContentPadding + 14.dp),
+    contentPadding = rememberScreenContentPadding(topContentPadding, bottomContentPadding),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
@@ -913,7 +965,7 @@ private fun CreateVpsProfileDialog(
   var xraySnis by remember(kind) { mutableStateOf(listOf("www.microsoft.com")) }
   var menu by remember { mutableStateOf(false) }
   val configuration = LocalConfiguration.current
-  val requiresPublicTls = kind == VpsServiceKind.XRAY && mode == "ws"
+  val requiresPublicTls = kind == VpsServiceKind.XRAY && (mode == "ws" || mode == "xhttp")
   val normalizedXraySnis = xraySnis.map(String::trim).filter(String::isNotBlank).distinct()
   val requiresSni = kind == VpsServiceKind.XRAY && mode == "reality"
   val hasRequiredSni = when {
@@ -923,7 +975,7 @@ private fun CreateVpsProfileDialog(
   val valid = name.isNotBlank() && port.toIntOrNull() in 1..65535 && (!requiresPublicTls || domain.isNotBlank()) && (!requiresSni || hasRequiredSni)
   val modes = when (kind) {
     VpsServiceKind.OPENVPN -> listOf("udp", "tcp")
-    VpsServiceKind.XRAY -> listOf("reality", "ws")
+    VpsServiceKind.XRAY -> listOf("reality", "ws", "xhttp")
     else -> listOf(mode)
   }
 
@@ -997,6 +1049,9 @@ private fun CreateVpsProfileDialog(
           OutlinedTextField(domain, { domain = it.trim() }, label = { Text(stringResource(R.string.vps_domain)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
           OutlinedTextField(email, { email = it.trim() }, label = { Text(stringResource(R.string.vps_letsencrypt_email_optional)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
           Text(stringResource(R.string.vps_automatic_tls_hint), style = MaterialTheme.typography.bodySmall)
+          if (mode == "xhttp") {
+            Text(stringResource(R.string.vps_xray_xhttp_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+          }
         }
       }
     },
@@ -1044,22 +1099,20 @@ private fun VpsHeaderCard(
   onAction: () -> Unit,
   horizontalPadding: Dp = 12.dp,
 ) {
-  Surface(
-    modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPadding),
-    shape = RoundedCornerShape(22.dp),
-    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
-    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.24f)),
-  ) {
-    Row(modifier = Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        if (description.isNotBlank()) Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.68f))
-      }
+  ScreenIntroHeader(
+    title = title,
+    description = description,
+    compact = horizontalPadding <= 12.dp,
+    trailing = {
       actionText?.let {
-        FilledTonalButton(enabled = actionEnabled, onClick = onAction) { Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text(it) }
+        FilledTonalButton(enabled = actionEnabled, onClick = onAction) {
+          Icon(Icons.Outlined.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(it)
+        }
       }
-    }
-  }
+    },
+  )
 }
 
 @Composable
@@ -1218,7 +1271,7 @@ private fun VpsServerSummaryCard(
 }
 
 @Composable
-private fun VpsServiceCard(kind: VpsServiceKind, state: VpsServiceState, enabled: Boolean, onOpen: () -> Unit, onInstall: () -> Unit, onRestart: () -> Unit, onLogs: () -> Unit, onRemove: () -> Unit) {
+private fun VpsServiceCard(kind: VpsServiceKind, state: VpsServiceState, enabled: Boolean, onOpen: () -> Unit, onInstall: () -> Unit, onSwitchVariant: () -> Unit, onRestart: () -> Unit, onLogs: () -> Unit, onRemove: () -> Unit) {
   val accent = if (state.installed && state.active) Color(0xFF22C55E) else if (state.installed) Color(0xFFF59E0B) else MaterialTheme.colorScheme.primary
   var menu by remember { mutableStateOf(false) }
   Card(
@@ -1244,6 +1297,9 @@ private fun VpsServiceCard(kind: VpsServiceKind, state: VpsServiceState, enabled
             DropdownMenuItem(enabled = enabled, text = { Text(stringResource(R.string.vps_open)) }, onClick = { menu = false; onOpen() })
             DropdownMenuItem(enabled = enabled, text = { Text(stringResource(R.string.vps_restart)) }, onClick = { menu = false; onRestart() })
             DropdownMenuItem(enabled = enabled, text = { Text(stringResource(R.string.vps_logs_title)) }, onClick = { menu = false; onLogs() })
+            if (kind == VpsServiceKind.OPENVPN) {
+              DropdownMenuItem(enabled = enabled, text = { Text(stringResource(R.string.vps_switch_variant)) }, onClick = { menu = false; onSwitchVariant() })
+            }
             DropdownMenuItem(enabled = enabled, text = { Text(stringResource(R.string.action_delete)) }, onClick = { menu = false; onRemove() })
           }
         }
@@ -1874,13 +1930,12 @@ private fun VpsLoadErrorCard(error: String, onRetry: () -> Unit) {
 
 @Composable
 private fun VpsEmptyState(title: String, hint: String, horizontalPadding: Dp = 12.dp) {
-  Surface(modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPadding), shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.surface.copy(alpha = 0.68f), border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.22f))) {
-    Column(Modifier.padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-      Icon(Icons.Outlined.Cloud, contentDescription = null, modifier = Modifier.size(38.dp), tint = MaterialTheme.colorScheme.primary)
-      Text(title, fontWeight = FontWeight.Bold)
-      if (hint.isNotBlank()) Text(hint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.66f))
-    }
-  }
+  EmptyStateCard(
+    title = title,
+    hint = hint,
+    icon = Icons.Outlined.Cloud,
+    modifier = Modifier.padding(horizontal = horizontalPadding),
+  )
 }
 
 @Composable
@@ -2001,6 +2056,9 @@ private fun importConfigIntoZdtd(
   server: VpsServer?,
   profile: VpsServiceProfile?,
   result: VpsConfigResult,
+  singBoxLxInstalled: Boolean,
+  singBoxLxStatusResolved: Boolean,
+  onLxImportRequired: () -> Unit,
   onDone: (String) -> Unit,
 ) {
   val base = listOfNotNull(server?.name, profile?.name, result.clientName).joinToString("-")
@@ -2025,13 +2083,22 @@ private fun importConfigIntoZdtd(
       }
     }
     VpsServiceKind.XRAY -> {
+      // Xray profiles (reality, ws and XHTTP) are imported into sing-box-lx:
+      // XHTTP is a native LX-only transport, and keeping a single target avoids
+      // creating profiles the standard core cannot run.
+      if (singBoxLxStatusResolved && !singBoxLxInstalled) {
+        onLxImportRequired()
+        return@importConfigIntoZdtd
+      }
       val link = result.shareLink ?: return onDone(context.getString(R.string.vps_import_failed))
-      val imported = runCatching { SingBoxOneLineImporter.import(link, 12345) }.getOrElse { return onDone(it.message ?: context.getString(R.string.vps_import_failed)) }
-      actions.createNamedProfile("sing-box", profileName) { created ->
+      val imported = runCatching {
+        SingBoxOneLineImporter.import(link, 12345, SingBoxImportTarget.LX)
+      }.getOrElse { return onDone(it.message ?: context.getString(R.string.vps_import_failed)) }
+      actions.createNamedProfile("sing-box-lx", profileName) { created ->
         if (created == null) return@createNamedProfile onDone(context.getString(R.string.create_failed))
-        actions.createSingBoxServer(created, "server") { serverName ->
+        actions.createSingBoxServer("sing-box-lx", created, "server") { serverName ->
           if (serverName == null) return@createSingBoxServer onDone(context.getString(R.string.vps_import_failed))
-          val serverBase = "/api/programs/sing-box/profiles/${url(created)}/servers/${url(serverName)}"
+          val serverBase = "/api/programs/sing-box-lx/profiles/${url(created)}/servers/${url(serverName)}"
           actions.saveText("$serverBase/config", imported.configJson) { configOk ->
             if (!configOk || result.sniOptions.isEmpty()) {
               onDone(context.getString(if (configOk) R.string.vps_import_success else R.string.vps_import_failed))

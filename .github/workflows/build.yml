@@ -1376,15 +1376,27 @@ jobs:
 
           echo "=== Build wireproxy (${WIREPROXY_REF}) ==="
           pushd "$SRC/wireproxy" > /dev/null
-          GOOS=android \
-          GOARCH=${{ matrix.goarch }} \
-          GOARM=${{ matrix.goarm }} \
-          CGO_ENABLED=${{ matrix.cgo_enabled }} \
-            go build \
-              -trimpath \
-              -ldflags="-s -w -buildid=" \
-              -o "$ARTIFACT_DIR/wireproxy" \
-              ./cmd/wireproxy
+          build_ok=0
+          for attempt in 1 2 3; do
+            if GOOS=android \
+            GOARCH=${{ matrix.goarch }} \
+            GOARM=${{ matrix.goarm }} \
+            CGO_ENABLED=${{ matrix.cgo_enabled }} \
+              go build \
+                -trimpath \
+                -ldflags="-s -w -buildid=" \
+                -o "$ARTIFACT_DIR/wireproxy" \
+                ./cmd/wireproxy; then
+              build_ok=1
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::wireproxy build failed after 3 attempts"
+              exit 1
+            fi
+            echo "::warning::wireproxy build failed (attempt $attempt), retrying"
+            sleep $((attempt * 10))
+          done
           popd > /dev/null
 
           chmod 755 "$ARTIFACT_DIR/wireproxy"
@@ -1894,6 +1906,9 @@ jobs:
 
 
       - name: Build sing-box-lx for Android
+        env:
+          # Follow the toolchain required by upstream go.mod/go.version automatically.
+          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
 
@@ -1918,10 +1933,9 @@ jobs:
           CURRENT_GO="$(go env GOVERSION | tr -d '[:space:]')"
           CURRENT_GO="${CURRENT_GO#go}"
           echo "sing-box-lx required Go: $EXPECTED_GO"
-          echo "Workflow installed Go: $CURRENT_GO"
+          echo "Effective Go: $CURRENT_GO (GOTOOLCHAIN=auto)"
           if [[ "$CURRENT_GO" != "$EXPECTED_GO" ]]; then
-            echo "::error::sing-box-lx $SING_BOX_LX_REF requires Go $EXPECTED_GO, workflow provides $CURRENT_GO"
-            exit 1
+            echo "::warning::sing-box-lx $SING_BOX_LX_REF lists Go $EXPECTED_GO; building with $CURRENT_GO because GOTOOLCHAIN=auto resolved the toolchain from go.mod"
           fi
 
           LX_TAGS="$(make -s -f Makefile.lx lx-print-tags)"
@@ -2663,6 +2677,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: build_gate
     if: needs.build_gate.outputs.should_build == 'true'
+    env:
+      GH_TOKEN: ${{ github.token }}
 
     strategy:
       fail-fast: false
@@ -2834,8 +2850,7 @@ jobs:
           download "https://www.netfilter.org/pub/libmnl/libmnl-1.0.5.tar.bz2" "$SRC/libmnl.tar.bz2"
           download "https://www.netfilter.org/pub/libnetfilter_queue/libnetfilter_queue-1.0.5.tar.bz2" "$SRC/libnetfilter_queue.tar.bz2"
 
-          ZLIB_REF="$(curl -fsSL --retry 5 --retry-delay 3 https://api.github.com/repos/madler/zlib/releases/latest \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          ZLIB_REF="$(bash scripts/ci/resolve-release-tag.sh madler/zlib v1.4)"
           test -n "$ZLIB_REF" || { echo "::error::Unable to resolve zlib latest tag"; exit 1; }
           download "https://github.com/madler/zlib/archive/refs/tags/${ZLIB_REF}.tar.gz" "$SRC/zlib.tar.gz"
 
@@ -2890,8 +2905,7 @@ jobs:
           chmod 755 "$ARTIFACT_DIR/nfqws2"
 
           echo "=== Clean and verify nfqws2 ELF ==="
-          CLEANER_TAG="$(curl -fsSL --retry 5 --retry-delay 3 https://api.github.com/repos/termux/termux-elf-cleaner/releases/latest \
-            | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          CLEANER_TAG="$(bash scripts/ci/resolve-release-tag.sh termux/termux-elf-cleaner v3.0.1)"
           if [[ -n "$CLEANER_TAG" ]]; then
             download "https://github.com/termux/termux-elf-cleaner/releases/download/${CLEANER_TAG}/termux-elf-cleaner" "$WORK/termux-elf-cleaner"
             chmod +x "$WORK/termux-elf-cleaner"
@@ -3119,6 +3133,7 @@ jobs:
             --disable-module-dirauth \
             --disable-seccomp \
             --disable-systemd \
+            --disable-lzma \
             --enable-static-openssl \
             --with-openssl-dir="$PREFIX" \
             --with-libevent-dir="$PREFIX" \
@@ -3257,6 +3272,9 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build lyrebird from official source
+        env:
+          # lyrebird tracks upstream main; allow its go.mod to request a newer toolchain
+          GOTOOLCHAIN: auto
         run: |
           set -euo pipefail
 
@@ -3268,7 +3286,21 @@ jobs:
           mkdir -p "$SRC" "$ARTIFACT_DIR"
 
           echo "=== Fetch official lyrebird source ==="
-          git clone --depth 1 --branch "$LYREBIRD_REF" https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird "$SRC/lyrebird"
+          for attempt in 1 2 3 4 5; do
+            rm -rf "$SRC/lyrebird"
+            if git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=20 \
+                 clone --depth 1 --branch "$LYREBIRD_REF" \
+                 https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird \
+                 "$SRC/lyrebird"; then
+              break
+            fi
+            if [[ "$attempt" -eq 5 ]]; then
+              echo "::error::Unable to clone lyrebird after 5 attempts"
+              exit 1
+            fi
+            echo "::warning::lyrebird clone failed (attempt $attempt), retrying"
+            sleep $((attempt * 5))
+          done
           LYREBIRD_COMMIT="$(git -C "$SRC/lyrebird" rev-parse HEAD)"
           printf '%s\n' "$LYREBIRD_COMMIT" | tee "$ARTIFACT_DIR/lyrebird.commit"
 
@@ -3324,7 +3356,7 @@ jobs:
           retention-days: 1
 
   module_binaries_ready:
-    name: Module binaries ready (OpenVPN + AmneziaWG + wireproxy + tun2socks + mihomo + sing-box + byedpi + dnscrypt + mieru + opera-proxy + Tor + lyrebird + nfqws + nfqws2)
+    name: Module binaries ready (OpenVPN + AmneziaWG + wireproxy + tun2socks + mihomo + sing-box + sing-box-lx + byedpi + dnscrypt + mieru + opera-proxy + Tor + lyrebird + nfqws2)
     runs-on: ubuntu-latest
     needs:
       - build_openvpn
@@ -3333,6 +3365,7 @@ jobs:
       - build_tun2socks
       - build_mihomo
       - build_singbox
+      - build_singbox_lx_optional
       - build_byedpi
       - build_dnscrypt
       - build_mieru
@@ -3347,6 +3380,7 @@ jobs:
       needs.build_tun2socks.result == 'success' &&
       needs.build_mihomo.result == 'success' &&
       needs.build_singbox.result == 'success' &&
+      needs.build_singbox_lx_optional.result == 'success' &&
       needs.build_byedpi.result == 'success' &&
       needs.build_dnscrypt.result == 'success' &&
       needs.build_mieru.result == 'success' &&
@@ -3583,6 +3617,11 @@ jobs:
         with:
           name: sing-box-arm64
           path: out/artifacts/sing-box/arm64
+      - name: Download sing-box-lx arm64
+        uses: actions/download-artifact@v8
+        with:
+          name: sing-box-lx-arm64
+          path: out/artifacts/sing-box-lx/arm64
       - name: Download byedpi arm64
         uses: actions/download-artifact@v8
         with:
@@ -3618,14 +3657,13 @@ jobs:
         with:
           name: nfqws2-arm64
           path: out/artifacts/nfqws2/arm64
-
       - name: Pack Magisk module archive
         run: |
           set -euo pipefail
 
           MODULE_BUILD_DIR="out/module_build/module_root"
           MODULE_ZIP="out/module/zdt_module.zip"
-          BINARIES="zdtd t2s d2s openvpn amneziawg-go awg wireproxy tun2socks mihomo sing-box byedpi dnscrypt mieru opera-proxy torproxy lyrebird nfqws2"
+          BINARIES="zdtd t2s d2s openvpn amneziawg-go awg wireproxy tun2socks mihomo sing-box sing-box-lx byedpi dnscrypt mieru opera-proxy torproxy lyrebird nfqws2"
 
           require_file() {
             local path="$1"
@@ -3646,6 +3684,7 @@ jobs:
               tun2socks) echo "out/artifacts/tun2socks/$arch/tun2socks" ;;
               mihomo) echo "out/artifacts/mihomo/$arch/mihomo" ;;
               sing-box) echo "out/artifacts/sing-box/$arch/sing-box" ;;
+              sing-box-lx) echo "out/artifacts/sing-box-lx/$arch/sing-box-lx" ;;
               byedpi) echo "out/artifacts/byedpi/$arch/byedpi" ;;
               dnscrypt) echo "out/artifacts/dnscrypt/$arch/dnscrypt" ;;
               mieru) echo "out/artifacts/mieru/$arch/mieru" ;;
@@ -3740,6 +3779,7 @@ jobs:
 
           ZIP_ENTRIES="$(unzip -Z1 "$MODULE_ZIP" 2>/dev/null)" || { echo "::error::Unable to read raw module zip"; exit 1; }
           printf '%s\n' "$ZIP_ENTRIES" | grep -Fx 'prebuilt/bin/arm64-v8a/zdtd' >/dev/null || { echo "::error::arm64 module binaries missing"; exit 1; }
+          printf '%s\n' "$ZIP_ENTRIES" | grep -Fx 'prebuilt/bin/arm64-v8a/sing-box-lx' >/dev/null || { echo "::error::arm64 sing-box-lx missing from module"; exit 1; }
           printf '%s\n' "$ZIP_ENTRIES" | grep -Fx 'zygisk/arm64-v8a.so' >/dev/null || { echo "::error::arm64 Zygisk binary missing"; exit 1; }
           printf '%s\n' "$ZIP_ENTRIES" | grep -Fx 'strategic/lua/zapret-lib.lua' >/dev/null || { echo "::error::zapret2 Lua library missing"; exit 1; }
           printf '%s\n' "$ZIP_ENTRIES" | grep -Fx 'strategic/lua/zapret-sni.lua' >/dev/null || { echo "::error::custom zapret-sni.lua missing"; exit 1; }

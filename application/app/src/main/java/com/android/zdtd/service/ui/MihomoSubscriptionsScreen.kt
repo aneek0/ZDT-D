@@ -54,6 +54,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -97,6 +98,8 @@ internal data class MihomoSubscriptionItemUi(
   val id: String,
   val name: String,
   val url: String,
+  val kind: String,
+  val targetPath: String,
   val enabled: Boolean,
   val basicEnabled: Boolean,
   val hwidEnabled: Boolean,
@@ -180,6 +183,8 @@ private data class MihomoSubscriptionDraft(
   val id: String? = null,
   val name: String = "",
   val url: String = "",
+  val kind: String = "proxy",
+  val targetPath: String = "",
   val enabled: Boolean = true,
   val basicEnabled: Boolean = false,
   val basicUsername: String = "",
@@ -194,6 +199,7 @@ private data class MihomoSubscriptionDraft(
   val osVersion: String = Build.VERSION.RELEASE.orEmpty(),
   val deviceModel: String = Build.MODEL.orEmpty(),
   val customHeadersText: String = "",
+  val content: String = "",
   val useRemoteInterval: Boolean = true,
   val updateIntervalMinutes: String = "60",
 )
@@ -221,6 +227,8 @@ private fun parseSubscriptionItem(obj: JSONObject): MihomoSubscriptionItemUi {
     id = obj.optString("id"),
     name = obj.optString("name"),
     url = obj.optString("url"),
+    kind = obj.optString("kind", "proxy"),
+    targetPath = obj.optString("target_path", ""),
     enabled = obj.optBoolean("enabled", true),
     basicEnabled = obj.optBoolean("basic_enabled", false),
     hwidEnabled = obj.optBoolean("hwid_enabled", false),
@@ -247,6 +255,10 @@ private fun parseSubscriptionNode(node: JSONObject): SubscriptionNodeUi = Subscr
   port = node.optInt("port"),
   targets = parseStringArray(node.optJSONArray("targets")),
 )
+
+@Composable
+private fun subscriptionErrorText(raw: String): String =
+  if (raw.startsWith("HAPP_ENCRYPTED")) stringResource(R.string.mihomo_sub_happ_encrypted) else raw
 
 private suspend fun loadSubscriptionNodes(actions: ZdtdActions, id: String): SubscriptionNodesUi? =
   suspendCancellableCoroutine { cont ->
@@ -301,6 +313,8 @@ private suspend fun loadMihomoSubscriptionDraft(actions: ZdtdActions, id: String
           id = it.optString("id"),
           name = it.optString("name"),
           url = it.optString("url"),
+          kind = it.optString("kind", "proxy"),
+          targetPath = it.optString("target_path", ""),
           enabled = it.optBoolean("enabled", true),
           basicEnabled = it.optBoolean("basic_enabled", false),
           basicUsername = it.optString("basic_username", ""),
@@ -340,6 +354,8 @@ private fun customHeadersJson(text: String): JSONObject {
 private fun draftToJson(draft: MihomoSubscriptionDraft): JSONObject = JSONObject()
   .put("name", draft.name.trim())
   .put("url", draft.url.trim())
+  .put("kind", draft.kind)
+  .put("target_path", draft.targetPath.trim())
   .put("enabled", draft.enabled)
   .put("basic_enabled", draft.basicEnabled)
   .put("basic_username", draft.basicUsername.trim())
@@ -398,7 +414,7 @@ fun SubscriptionsScreen(
   var bulkCreatingProfile by remember { mutableStateOf(false) }
   var manualDraft by remember { mutableStateOf<ManualImportDraft?>(null) }
   var manualCreatingProfile by remember { mutableStateOf(false) }
-  var showLxInstallRequired by remember { mutableStateOf(false) }
+  var showLxInstallRequired by rememberSaveable { mutableStateOf(false) }
   var nodeExport by remember { mutableStateOf<SubscriptionNodeExportUi?>(null) }
 
   fun snack(text: String) { scope.launch { snackHost.showSnackbar(text) } }
@@ -758,6 +774,7 @@ fun SubscriptionsScreen(
 
   if (editor != null) {
     MihomoSubscriptionEditorDialog(
+      actions = actions,
       draft = editor!!,
       saving = editorLoading,
       onDismiss = { if (!editorLoading) editor = null },
@@ -803,12 +820,7 @@ fun SubscriptionsScreen(
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
-    contentPadding = androidx.compose.foundation.layout.PaddingValues(
-      start = if (compact) 12.dp else 16.dp,
-      end = if (compact) 12.dp else 16.dp,
-      top = topContentPadding + 12.dp,
-      bottom = bottomContentPadding + 18.dp,
-    ),
+    contentPadding = rememberScreenContentPadding(topContentPadding, bottomContentPadding),
     verticalArrangement = Arrangement.spacedBy(10.dp),
   ) {
     item {
@@ -1000,7 +1012,7 @@ private fun MihomoSubscriptionCard(
           shape = MaterialTheme.shapes.medium,
           border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.20f)),
         ) {
-          Text(status.lastError, Modifier.fillMaxWidth().padding(10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 4, overflow = TextOverflow.Ellipsis)
+          Text(subscriptionErrorText(status.lastError), Modifier.fillMaxWidth().padding(10.dp), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 4, overflow = TextOverflow.Ellipsis)
         }
       } else if (status.lastUpdatedAt > 0) {
         Text(stringResource(R.string.mihomo_sub_updated_value, formatEpoch(status.lastUpdatedAt)), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.58f))
@@ -1572,6 +1584,7 @@ private fun SubscriptionBulkImportDialog(
 
 @Composable
 private fun MihomoSubscriptionEditorDialog(
+  actions: ZdtdActions,
   draft: MihomoSubscriptionDraft,
   saving: Boolean,
   onDismiss: () -> Unit,
@@ -1579,8 +1592,12 @@ private fun MihomoSubscriptionEditorDialog(
 ) {
   val context = LocalContext.current
   var state by remember(draft) { mutableStateOf(draft) }
+  var preview by remember { mutableStateOf<List<SubscriptionNodeUi>>(emptyList()) }
+  var previewing by remember { mutableStateOf(false) }
+  var previewError by remember { mutableStateOf("") }
   val valid = state.name.trim().isNotBlank() &&
     (state.url.startsWith("http://") || state.url.startsWith("https://")) &&
+    (state.kind != "file" || state.targetPath.isNotBlank()) &&
     (!state.hwidEnabled || state.hwid.trim().isNotBlank()) &&
     (!state.basicEnabled || state.basicUsername.trim().isNotBlank()) &&
     (state.updateIntervalMinutes.toLongOrNull() ?: 0L) in 15L..10080L
@@ -1598,6 +1615,87 @@ private fun MihomoSubscriptionEditorDialog(
         }
         item {
           OutlinedTextField(state.url, { state = state.copy(url = it.trim().take(2048)) }, label = { Text(stringResource(R.string.mihomo_sub_url)) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        }
+        item {
+          Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FilterChip(
+              selected = state.kind != "file",
+              onClick = { state = state.copy(kind = "proxy") },
+              label = { Text(stringResource(R.string.subscription_kind_proxy)) },
+            )
+            FilterChip(
+              selected = state.kind == "file",
+              onClick = { state = state.copy(kind = "file") },
+              label = { Text(stringResource(R.string.subscription_kind_file)) },
+            )
+          }
+          if (state.kind == "file") {
+            OutlinedTextField(
+              value = state.targetPath,
+              onValueChange = { state = state.copy(targetPath = it.trim().take(512)) },
+              label = { Text(stringResource(R.string.subscription_target_path)) },
+              supportingText = { Text(stringResource(R.string.subscription_target_path_hint)) },
+              modifier = Modifier.fillMaxWidth(),
+              singleLine = true,
+            )
+          }
+        }
+        item {
+          if (state.kind == "proxy") {
+          OutlinedTextField(
+            value = state.content,
+            onValueChange = { state = state.copy(content = it.take(4 * 1024 * 1024)) },
+            label = { Text(stringResource(R.string.mihomo_sub_content_label)) },
+            supportingText = { Text(stringResource(R.string.mihomo_sub_content_hint)) },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3,
+            maxLines = 8,
+          )
+          Button(
+            enabled = !previewing && state.content.isNotBlank(),
+            onClick = {
+              previewing = true
+              previewError = ""
+              actions.postJsonResult(
+                "/api/subscriptions/preview",
+                JSONObject().put("content", state.content),
+              ) { obj ->
+                previewing = false
+                val nodes = obj?.optJSONArray("nodes")
+                if (nodes == null) {
+                  preview = emptyList()
+                  previewError = obj?.optString("error", "").orEmpty()
+                    .ifBlank { context.getString(R.string.mihomo_sub_preview_failed) }
+                } else {
+                  preview = (0 until nodes.length()).mapNotNull { index ->
+                    nodes.optJSONObject(index)?.let(::parseSubscriptionNode)
+                  }
+                }
+              }
+            },
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(stringResource(if (previewing) R.string.mihomo_sub_previewing else R.string.mihomo_sub_preview))
+          }
+          if (previewError.isNotBlank()) {
+            Text(previewError, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+          }
+          if (preview.isNotEmpty()) {
+            Text(
+              stringResource(R.string.mihomo_sub_preview_count, preview.size),
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.primary,
+            )
+            preview.forEach { node ->
+              Text(
+                "${node.name} — ${node.protocol}${if (node.transport.isNotBlank()) "/${node.transport}" else ""} (${node.server}:${node.port})",
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+          }
         }
         item {
           SubscriptionToggleRow(stringResource(R.string.mihomo_sub_basic_auth), stringResource(R.string.mihomo_sub_basic_auth_desc), state.basicEnabled) { state = state.copy(basicEnabled = it) }
@@ -1805,7 +1903,7 @@ internal fun MihomoProfileSubscriptionsTab(
               Text(stringResource(R.string.mihomo_profile_subscription_disabled_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.52f))
             }
             if (item.status.lastError.isNotBlank()) {
-              Text(item.status.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
+              Text(subscriptionErrorText(item.status.lastError), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
           }
         }

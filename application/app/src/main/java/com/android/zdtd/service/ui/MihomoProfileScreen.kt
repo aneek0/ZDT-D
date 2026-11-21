@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -60,6 +61,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -1334,22 +1336,28 @@ private fun setMihomoProviderHeader(raw: String, userAgent: String, authorizatio
 }
 
 private fun setMihomoProviderOverride(raw: String, draft: MihomoProviderDraft): String {
-  val lines = mutableListOf<String>()
-  if (draft.overridePrefix.isNotBlank()) lines += "additional-prefix: ${yamlQuote(draft.overridePrefix.trim())}"
-  if (draft.overrideSuffix.isNotBlank()) lines += "additional-suffix: ${yamlQuote(draft.overrideSuffix.trim())}"
-  if (draft.overrideTfo) lines += "tfo: true"
-  if (draft.overrideMptcp) lines += "mptcp: true"
-  if (draft.overrideUdp) lines += "udp: true"
-  if (draft.overrideUdpOverTcp) lines += "udp-over-tcp: true"
-  if (draft.overrideDown.isNotBlank()) lines += "down: ${yamlQuote(draft.overrideDown.trim())}"
-  if (draft.overrideUp.isNotBlank()) lines += "up: ${yamlQuote(draft.overrideUp.trim())}"
-  if (draft.overrideSkipCertVerify) lines += "skip-cert-verify: true"
-  if (draft.overrideDialerProxy.isNotBlank()) lines += "dialer-proxy: ${draft.overrideDialerProxy.trim()}"
-  if (draft.overrideInterfaceName.isNotBlank()) lines += "interface-name: ${draft.overrideInterfaceName.trim()}"
-  if (draft.overrideRoutingMark.isNotBlank()) lines += "routing-mark: ${draft.overrideRoutingMark.filter(Char::isDigit)}"
-  if (draft.overrideIpVersion.isNotBlank()) lines += "ip-version: ${draft.overrideIpVersion.trim()}"
-  if (draft.overrideProxyName.isNotBlank()) lines += "proxy-name: ${yamlQuote(draft.overrideProxyName.trim())}"
-  return appendMihomoProviderNestedBlock(raw, "override", lines)
+  // Update known override keys in place instead of rewriting the whole block:
+  // users may keep custom Mihomo fields here (client-fingerprint, reality-opts,
+  // support-x25519mlkem768, ...), and those must survive provider edits.
+  var out = raw
+  fun put(key: String, value: String, quote: Boolean = false) {
+    out = upsertMihomoNestedScalar(out, "override", key, value, quote = quote)
+  }
+  put("additional-prefix", draft.overridePrefix.trim(), quote = true)
+  put("additional-suffix", draft.overrideSuffix.trim(), quote = true)
+  put("tfo", if (draft.overrideTfo) "true" else "")
+  put("mptcp", if (draft.overrideMptcp) "true" else "")
+  put("udp", if (draft.overrideUdp) "true" else "")
+  put("udp-over-tcp", if (draft.overrideUdpOverTcp) "true" else "")
+  put("down", draft.overrideDown.trim(), quote = true)
+  put("up", draft.overrideUp.trim(), quote = true)
+  put("skip-cert-verify", if (draft.overrideSkipCertVerify) "true" else "")
+  put("dialer-proxy", draft.overrideDialerProxy.trim())
+  put("interface-name", draft.overrideInterfaceName.trim())
+  put("routing-mark", draft.overrideRoutingMark.filter(Char::isDigit))
+  put("ip-version", draft.overrideIpVersion.trim())
+  put("proxy-name", draft.overrideProxyName.trim(), quote = true)
+  return out
 }
 
 private fun setMihomoProviderHealthCheck(raw: String, draft: MihomoProviderDraft): String {
@@ -2366,7 +2374,7 @@ fun MihomoProfileScreen(
   val prof = program?.profiles?.firstOrNull { it.name == profile }
   val basePath = remember(profile) { mihomoProfilePath(profile) }
 
-  var selectedTab by remember(profile) { mutableIntStateOf(0) }
+  var selectedTab by rememberSaveable(profile) { mutableIntStateOf(0) }
   var loading by remember(profile) { mutableStateOf(true) }
   var tunText by remember(profile) { mutableStateOf("tun20") }
   var mixedPortText by remember(profile) { mutableStateOf("17890") }
@@ -2385,7 +2393,7 @@ fun MihomoProfileScreen(
   var usedMihomoControllerPorts by remember(profile) { mutableStateOf(emptySet<Int>()) }
   var usedVpnIpv4Cidrs by remember(profile) { mutableStateOf(emptyList<VpnIpv4Use>()) }
   var pendingChanges by remember(profile) { mutableStateOf(emptyList<MihomoPendingChange>()) }
-  var pendingExpanded by remember(profile) { mutableStateOf(false) }
+  var pendingExpanded by rememberSaveable(profile) { mutableStateOf(false) }
   var mihomoWebPanelChecking by remember(profile) { mutableStateOf(false) }
   var selectedSubscriptionIds by remember(profile) { mutableStateOf(emptySet<String>()) }
 
@@ -2848,7 +2856,7 @@ private fun MihomoPendingChangesPanel(
 ) {
   if (pendingChanges.isEmpty()) return
   Column(
-    modifier = modifier.width(if (compact) 286.dp else 360.dp),
+    modifier = modifier.fillMaxWidth().widthIn(max = 360.dp),
     horizontalAlignment = Alignment.End,
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
@@ -5464,13 +5472,24 @@ private fun MihomoRawSectionEditorTab(
   defaultText: String,
   onSaveYaml: (String) -> Unit,
 ) {
-  var text by remember(yamlText, section) {
+  // Keep the editor's own text alive across autosaves: keying it on yamlText
+  // discarded the local state right after every save and dropped IME focus.
+  var text by remember(section) {
     val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd()
     mutableStateOf(if (extracted == "$section:") "" else extracted)
   }
-  var lastSaved by remember(yamlText, section) {
+  var lastSaved by remember(section) {
     val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd()
     mutableStateOf(if (extracted == "$section:") "" else extracted)
+  }
+  LaunchedEffect(yamlText, section) {
+    val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd().let {
+      if (it == "$section:") "" else it
+    }
+    if (extracted != lastSaved) {
+      text = extracted
+      lastSaved = extracted
+    }
   }
   LaunchedEffect(text) {
     if (text.trimEnd() == lastSaved.trimEnd()) return@LaunchedEffect

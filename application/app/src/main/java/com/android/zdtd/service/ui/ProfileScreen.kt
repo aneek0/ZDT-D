@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -51,7 +52,7 @@ fun ProfileScreen(
   val pfx = "/api/programs/$programId/profiles/$profile"
 
   // Default open: Apps tab (Danil request).
-  var tab by remember { mutableStateOf(0) }
+  var tab by rememberSaveable { mutableStateOf(0) }
   val screenScroll = rememberScrollState()
   // Viewport edges of the scrolling container: the nfqws2 item editor needs
   // them to auto-scroll while an element is dragged.
