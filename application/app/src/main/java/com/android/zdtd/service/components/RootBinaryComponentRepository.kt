@@ -20,9 +20,17 @@ data class RootBinaryComponentSpec(
   val programIds: List<String>,
   val displayName: String,
   val dependencies: Set<String> = emptySet(),
-)
+  val arm64Only: Boolean = false,
+) {
+  fun supportsDevice(): Boolean = !arm64Only || "arm64-v8a" in Build.SUPPORTED_ABIS
+}
 
 object RootBinaryComponentCatalog {
+  val urnetwork = RootBinaryComponentSpec(
+    "urnetwork", "urnetwork.zip", listOf("proxy-socks", "urnetwork-provider"), listOf("urnetwork"), "URnetwork",
+    arm64Only = true,
+  )
+
   val moduleComponents: List<RootBinaryComponentSpec> = listOf(
     RootBinaryComponentSpec("nfqws2", "nfqws2.zip", listOf("nfqws2"), listOf("nfqws2"), "Zapret 2 (nfqws2)"),
     RootBinaryComponentSpec("byedpi", "byedpi.zip", listOf("byedpi"), listOf("byedpi"), "ByeDPI"),
@@ -33,12 +41,24 @@ object RootBinaryComponentCatalog {
     RootBinaryComponentSpec("amneziawg", "amneziawg.zip", listOf("amneziawg-go", "awg"), listOf("amneziawg"), "AmneziaWG"),
     RootBinaryComponentSpec("mihomo", "mihomo.zip", listOf("mihomo"), listOf("mihomo"), "Mihomo"),
     RootBinaryComponentSpec("mieru", "mieru.zip", listOf("mieru"), listOf("mieru"), "Mieru"),
-    RootBinaryComponentSpec("tor", "tor.zip", listOf("torproxy", "lyrebird"), listOf("tor"), "Tor"),
+    urnetwork,
   )
 
   private val byId = moduleComponents.associateBy { it.id }
   fun find(id: String): RootBinaryComponentSpec? = byId[id]
   val moduleIds: Set<String> = byId.keys
+}
+
+internal fun selectUrnetworkForModuleInstall(
+  selected: Set<String>,
+  supportsArm64: Boolean,
+  isRussian: Boolean,
+  retain: Boolean,
+): Set<String> = when {
+  !supportsArm64 -> selected - RootBinaryComponentCatalog.urnetwork.id
+  retain -> selected + RootBinaryComponentCatalog.urnetwork.id
+  isRussian -> selected - RootBinaryComponentCatalog.urnetwork.id
+  else -> selected
 }
 
 enum class RootBinaryComponentStage {
@@ -170,7 +190,7 @@ class RootBinaryComponentRepository(
       stage = if (installed) RootBinaryComponentStage.INSTALLED else RootBinaryComponentStage.IDLE,
       installed = installed,
       statusResolved = true,
-      selectedAbi = selectAbi().orEmpty(),
+      selectedAbi = selectAbi(spec).orEmpty(),
       installedVersion = if (installed) readInstalledVersion(spec) else "",
     )
   }
@@ -226,7 +246,7 @@ class RootBinaryComponentRepository(
       stage = RootBinaryComponentStage.IDLE,
       installed = false,
       statusResolved = true,
-      selectedAbi = selectAbi().orEmpty(),
+      selectedAbi = selectAbi(spec).orEmpty(),
     )
   }
 
@@ -234,7 +254,7 @@ class RootBinaryComponentRepository(
     spec: RootBinaryComponentSpec,
     onState: (RootBinaryComponentState) -> Unit,
   ): RootBinaryComponentState {
-    val abi = selectAbi() ?: return failed(spec, Build.SUPPORTED_ABIS.joinToString())
+    val abi = selectAbi(spec) ?: return failed(spec, Build.SUPPORTED_ABIS.joinToString())
     runningBinary(spec)?.let { running ->
       return failed(spec, "Stop ZDT-D before updating the running component ($running).", abi)
     }
@@ -521,6 +541,18 @@ class RootBinaryComponentRepository(
     check(root.writeTextFile(infoPath(spec), info.toString(2))) { "Unable to write component installation metadata" }
   }
 
+  /** Records a version installed outside the normal archive flow (e.g. GitHub release picker). */
+  fun markVersionInstalled(componentId: String, version: String) {
+    val spec = RootBinaryComponentCatalog.find(componentId) ?: return
+    val info = JSONObject()
+      .put("installed", true)
+      .put("component", spec.id)
+      .put("selected_abi", selectAbi(spec).orEmpty())
+      .put("installed_version", version.trim())
+      .put("installed_at_unix", System.currentTimeMillis() / 1000L)
+    runCatching { root.writeTextFile(infoPath(spec), info.toString(2)) }
+  }
+
   private fun readInstalledVersion(spec: RootBinaryComponentSpec): String {
     val raw = runCatching { root.readTextFile(infoPath(spec)) }.getOrDefault("")
     return runCatching { JSONObject(raw).optString("installed_version", "") }.getOrDefault("")
@@ -528,7 +560,7 @@ class RootBinaryComponentRepository(
 
   private fun infoPath(spec: RootBinaryComponentSpec): String = "$COMPONENT_INFO_DIR/${spec.id}.json"
 
-  private fun selectAbi(): String? =
+  private fun selectAbi(spec: RootBinaryComponentSpec? = null): String? =
     "arm64-v8a".takeIf { Build.SUPPORTED_ABIS.contains(it) }
 
   private fun state(
@@ -551,7 +583,7 @@ class RootBinaryComponentRepository(
     installedVersion = version,
   )
 
-  private fun failed(spec: RootBinaryComponentSpec, message: String, abi: String = selectAbi().orEmpty()) = RootBinaryComponentState(
+  private fun failed(spec: RootBinaryComponentSpec, message: String, abi: String = selectAbi(spec).orEmpty()) = RootBinaryComponentState(
     id = spec.id,
     stage = RootBinaryComponentStage.FAILED,
     installed = isInstalled(spec),

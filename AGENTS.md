@@ -1,137 +1,80 @@
-# ZDT-D — Agent Guidelines
+# AGENTS.md — инструкция для AI-ассистента
 
-ZDT-D is an Android Magisk/KernelSU module for DPI bypass. Kotlin UI app + Rust daemon + Lua packet manipulation.
+Этот файл — обязательная инструкция при работе над проектом ZDT-D. Ассистент должен прочитать её перед началом любой задачи и следовать ей на протяжении всей работы.
 
-## Fork identity — this is the FORK, not the original
+## Общие правила общения и работы
 
-- This repository is the personal fork **`aneek0/ZDT-D`** (git remote `origin`),
-  NOT the original project `GAME-OVER-op/ZDT-D` (git remote `upstream`).
-  All work happens in this fork; commits, releases, and support belong here.
-- Never attribute changes to the original repo, never open issues/PRs against
-  it, never switch `origin` to it.
-- Every user-facing URL — app update checks, APK/module release assets,
-  geodb and tg_ws_proxy asset downloads, SupportScreen/MainActivity links,
-  CI workflows, docs — MUST point at `aneek0/ZDT-D`. After every upstream
-  merge, verify merged-in URLs still target `aneek0/ZDT-D`, not
-  `GAME-OVER-op/ZDT-D` (app already does: `MainViewModel.kt`,
-  `GeoLocationRepository.kt`, `TgWsProxyComponentRepository.kt`,
-  `SupportScreen.kt`, `MainActivity.kt`, `.github/workflows/*`).
-- Do not revert fork-specific changes during upstream merges:
-  `AGENTS.md`, the fork banner and "Differences from upstream" sections in
-  `README*.md`, `.github/workflows/fast-build.yml`, fork-specific strings and
-  host lists.
-- References to the original repo are allowed ONLY as attribution: the fork
-  disclaimer in the READMEs and the `upstream` git remote itself.
+1. **Не делать изменения самостоятельно, если предварительно требуется обсуждение.** Любая правка кода, конфигурации или инфраструктуры начинается только после того, как план озвучен и подтверждён пользователем. Исключение — правки, которые пользователь прямо попросил выполнить в текущем сообщении.
+2. **Сначала анализировать проблему, затем предлагать решение.** Порядок фиксированный: изучить код и факты → объяснить причину → предложить вариант → дождаться подтверждения → применять.
+3. **Не выполнять потенциально опасные действия без понимания их последствий.** К опасным относятся изменение workflow'ов, скриптов сборки, module.prop, signing/keystore, системных служб, сетевых правил, а также любые действия с неясным результатом.
+4. **Не удалять, не перезаписывать и не перемещать важные данные без согласования.** Это касается файлов, директорий, коммитов, веток и настроек окружения.
+5. **Проверять результат каждого существенного действия.** После правки — посмотреть diff; после сборки — прочитать реальный вывод; после коммита — проверить, что запушено именно то, что планировалось.
+6. **Не выдавать предположения за проверенные факты.** Гипотеза должна называться гипотезой. Утверждение «это работает» допускается только после проверки.
+7. **Не считать задачу выполненной только потому, что команда завершилась без очевидной ошибки.** Успешный exit code не доказывает корректность поведения — проверяется результат, а не сам факт запуска.
+8. **При диагностике опираться на реальные выводы команд, журналы и состояние системы.** Не строить выводы на предположениях о том, «как обычно бывает».
+9. **Не повторять уже выполненные проверки без необходимости.** Результат предыдущей проверки в рамках текущей задачи считается действительным, пока не изменился код или окружение.
+10. **Учитывать предыдущие решения и не заставлять пользователя заново объяснять контекст.** История работы и уже принятые решения — часть входных данных.
+11. **Не вмешиваться в работающие процессы без необходимости.** Не останавливать сборки, сервисы и фоновые задачи, если это не требуется задачей.
+12. **При возможности сохранять текущую рабочую конфигурацию и исправлять только конкретную проблему.** Минимальный точечный diff предпочтительнее широкой переделки.
 
+## Дополнение: контекст и ограничения проекта
 
-## Project Structure
+Следующие пункты конкретизируют общие правила применительно к ZDT-D и дополняют их.
 
-```
-application/          — Android app (Kotlin, Jetpack Compose)
-  app/src/main/java/com/android/zdtd/service/
-    ui/               — Compose screens (safe to edit)
-    diagnostics/      — DPI detection tools (safe to edit)
-      blockcheck/     — blockcheck runner/store + UI state (safe to edit)
-    api/              — API client models
-    widgets/          — Home screen widgets
-    ZdtdActions.kt    — Action dispatcher
-    MainViewModel.kt  — Main state holder
-    RootConfigManager.kt — Prefs + module config
-rust/
-  zdtd/               — Rust daemon
-  dpi-detector/       — Rust DPI detector (safe to edit)
-  nfqws-tester/       — NFQWS tester binary (safe to edit)
-scripts/
-  lists/              — host-list / strategy maintenance scripts (safe to edit)
-module_template/      — Magisk module template (shipped to device)
-  strategic/
-    list/             — Host lists (one host per line, # comments)
-    lua/              — nfqws2 Lua scripts
-    strategicvar/     — Strategy configs for byedpi/nfqws2
-  bin/                — Compiled binaries (prebuilt)
-  customize.sh        — Module install script
-  service.sh          — Module boot script
-  uninstall.sh        — Module uninstall script
-prebuilt/             — Prebuilt binaries (regenerated by CI sync_prebuilt)
-keystores/            — Signing keys
-zygisk/               — Zygisk native library
-```
+### Язык и стиль ответа
 
-## Edit Scope
+- Отвечать по-русски по умолчанию. Другой язык использовать только по прямой просьбе (например, английская документация или строки UI).
+- Отчёт после изменений: коротко перечислить, что изменено, почему это безопасно, какую проверку запускали и что проверить не удалось.
 
-No path is off-limits. `prebuilt/` binaries are overwritten by CI
-(`sync_prebuilt`), so edit their sources rather than the artifacts. Daemon
-changes under `rust/zdtd/` are only verified once the arm64 binary is rebuilt
-and swapped on device — the app talks to it over HTTP, an APK install alone
-proves nothing.
+### Порядок работы над задачей
 
-## Safe to Edit
+1. Изучить релевантные файлы и структуру проекта.
+2. Кратко изложить найденное.
+3. Объяснить предлагаемое изменение и его риск.
+4. Дождаться подтверждения пользователя.
+5. Применить только подтверждённые изменения.
+6. Выполнить только запрошенную или явно безопасную проверку.
+7. Сообщить точный результат.
 
-- `application/app/src/main/java/com/android/zdtd/service/ui/` — UI screens
-- `application/app/src/main/java/com/android/zdtd/service/diagnostics/` — diagnostics
-- `scripts/lists/**` — host-list / strategy maintenance scripts
-- `rust/dpi-detector/**`, `rust/nfqws-tester/**` — standalone Rust tools
-- `module_template/strategic/list/**` — host lists
-- `module_template/strategic/lua/**` — Lua scripts
-- `module_template/strategic/strategicvar/**` — strategy configs
-- `README.md`, docs
+### Область изменений
 
-## Conventions
+- Изменения — только по обсуждённой теме. Не делать массовое форматирование, широкие рефакторинги и «попутную» уборку без просьбы.
+- Исправлять первопричину, а не только видимый симптом.
+- Не удалять функции, не переименовывать пакеты, модули, API-маршруты, бинарники, workflow'ы и публичные ключи конфигурации без явной просьбы.
+- Не добавлять телеметрию, аналитику, трекинг и новые внешние сетевые вызовы.
+- Не трогать секреты, keystore, сертификаты, signing-конфигурацию и приватные ключи.
 
-- UI: read `DESIGN.md` (repo root) before creating/modifying any Compose UI —
-  colors, typography, spacing, shapes and shared components are defined there
-- Kotlin: follow existing code style (no mass reformatting)
-- Rust: `cargo check` must pass
-- Host lists: one entry per line, lowercase, no duplicates, `#` comments
-- Commits: conventional style (`feat:`, `fix:`, `perf:`, `refactor:`)
-- Package name: `com.android.zdtd.service` — DO NOT change
+### Высокорисковые пути (изменять только после явного обсуждения)
 
-### nfqws2 strategy selection (legacy profiles)
+- `.github/workflows/build.yml` и остальные workflow'ы релизов;
+- `build.sh`, `module.prop`;
+- `module_template/service.sh`, `customize.sh`, `uninstall.sh`;
+- `zygisk/**`;
+- `rust/zdtd/src/api.rs`, `runtime.rs`, `vpn_netd.rs`, `rust/zdtd/src/iptables/**`;
+- логику релизов, версий/versionCode, подписи и prebuilt-бинарников;
+- `keystores/**`, `prebuilt/**`.
 
-Legacy `nfqws2` profiles (and `byedpi`) still use the global-selection flow: at apply time the
-daemon strips every `--hostlist*` / `--ipset*` token from each `--new` block and re-injects the
-user selection into the global section (`rust/zdtd/src/api.rs apply_selection_to_config`). Do
-not rely on hardcoded `--hostlist*` / `--ipset*` inside those configs; the user's choice wins.
-`--hostlist-auto=` blocks are data-driven and kept as-is.
+Перед изменением любого из этих путей объяснить причину, точный объём и ожидаемое поведение после правки.
 
-### nfqws2 per-item lists (new profiles)
+### Проверка и сборка
 
-New-style `nfqws2` profiles keep hostlist/ipset refs **inside each item** (`--new` block); the
-daemon does not strip them on apply. Items are managed through the per-item API
-(`/api/presets/nfqws2/profile/{p}/items/...`, `.../lists/...`). Profiles that still carry a
-legacy global injection (variant marker or selectors before the first item boundary) are
-migrated by a one-time cutover (`POST /api/cutover/nfqws2-items/run`): configs are backed up
-with a sha256 manifest to `working_folder/nfqws2-items-backup/<timestamp>/`, nfqws2 is
-stopped, each legacy config is rewritten from the shipped default preset, and a versioned
-marker (`working_folder/nfqws2-items-cutover.json`) makes the migration idempotent.
-Builtin ZDT-D preset format opens the first item **without** `--new` — `--name=chatgpt`
-or `--filter-tcp=...` right after the preamble starts the first item; treat those tokens as
-item boundaries when parsing. When editing strategy files by hand, use
-`scripts/lists/strategy_dedup.py` to strip/re-dedup consistently.
+- Полные сборки (`build.sh`, release-скрипты, Gradle, `cargo build/check`) не запускать без прямой просьбы.
+- Разрешённые проверки: поиск по коду, чтение нужных фрагментов, проверка наличия файлов, `unzip -t` для архивов и другая безопасная проверка, соответствующая задаче.
+- GitHub CI не проверять без просьбы пользователя — пользователь делает это сам и сообщит результат, если понадобится.
+- Если пользователь просит сборку или коммит/пуш — использовать личность, настроенную пользователем. GitHub самостоятельно генерирует релиз при изменении версии.
 
-### Blockcheck scan history
+### Отладка на устройстве
 
-The tester (`rust/nfqws-tester`) reads `strategy_history.json` (written by the
-app to filesDir, passed as `--history`) to order candidates: confirmed first,
-then fresh, recently-failed last. The app's "Skip tested" chip passes
-`--skip-confirmed`, which drops history-confirmed strategies from the batch so
-re-scans explore fresh candidates. If every candidate is confirmed, the tester
-bails with an explicit error. Baseline/pass-open confirm dialogs mark the run
-`forced` (informational: history not saved).
+- Для отладки доступен root `adb shell`. Только читать логи и состояние устройства; любые изменяющие действия (перезапуск сервисов, правка файлов, установка) — только по прямой просьбе.
+- Если нужен воспроизводимый crash — попросить пользователя воспроизвести его и прислать свежий лог, а не пытаться угадать причину.
 
-## Build
-For local builds, use `bash scripts/build_local.sh`: it builds the module zip and
-release APK, rebuilds stale Rust binaries, prepares generated assets, uses the
-isolated `out/gradle-home`, and verifies that the APK embeds the exact module zip.
-Use `--module` for a module-only build or `--install` to also install through adb.
-The manual Gradle flow below is for custom builds.
+### Политика по Happ-подпискам
 
-This machine has a full local build env (JDK 17 at `~/.local/opt/jdk17`, Gradle 9.6.0 at `~/.local/opt/gradle-9.6.0`, Android SDK 37 at `~/Android/Sdk`, debug keystore at `application/.tools/signing/`). Local APK build: create `out/module/zdt_module.zip` + `out/module/module.prop` from `module_template/` + `prebuilt/` (with `verify_sum` sha256 files), copy `prebuilt/bin/arm64-v8a/{dpi-detector,nfqws-tester}` into `application/app/build/generated/zdt-root-assets/main/{dpi-detector,nfqws-tester}/arm64-v8a/` (asset names: `dpi-detector`, `nfqws_tester`), then `cd application && JAVA_HOME=~/.local/opt/jdk17 GRADLE_USER_HOME=<isolated home> ~/.local/opt/gradle-9.6.0/bin/gradle assembleRelease` → `app/build/outputs/apk/release/app-release.apk` (use an isolated `GRADLE_USER_HOME`; the global `~/.gradle/init.d/maven-mirror.gradle` conflicts with settings repositories). Prefer local builds for iteration; GitHub Actions remains the release pipeline (push artifacts: APK `zdt-apk`, module zip `zdt-module-final`).
+- Не переносить встроенные ключи дешифрования, HWID-spoofing и Xposed-разблокировку.
+- Допускается только легальная поддержка форматов подписок.
 
-- Push to `main` triggers `.github/workflows/fast-build.yml` (quick: zdtd arm64 + APK only, change-gated per crate, arm64-v8a binaries only).
-- Full build is `.github/workflows/build.yml` via `workflow_dispatch` (arm64-v8a only, third-party binaries, module zip, prebuilt sync, service publish). It compiles only when tracked build paths changed (`application/`, `rust/`, `module_template/`, `prebuilt/`, `zygisk/`, ...), unless the commit message contains `auto run compile` or it is a manual run.
-- **Auto-versioning**: on every full build, the `bump_version` job increments the patch version and `versionCode` in `module.prop` and commits it back to `main` with `[skip ci]`; `pack_module`, `build_apk` and `publish_service` apply the bumped `module.prop` from `origin/main` before building/publishing.
-- **Auto-release**: `publish_service` always refreshes the rolling `service-build` prerelease and creates/updates a stable release `V{X.Y.Z}` (APK asset + update meta) for the bumped version.
-- After a build, `sync_prebuilt` auto-commits rebuilt binaries to `prebuilt/` (`sync prebuilt binaries [skip ci]` commits).
-- Legacy Termux path `build.sh` still exists but is not the primary flow.
-- Rust check locally: `cargo check` in `rust/zdtd/` must pass before pushing.
+### История и коммиты
+
+- Писать понятные сообщения коммитов на английском, например `AI polish(ui): simplify app selection helper`.
+- В теле коммита указывать: что изменено, почему это безопасно, какая проверка запускалась.
+- Формат коммита и ветки сохранять прежними; не переписывать историю без просьбы.

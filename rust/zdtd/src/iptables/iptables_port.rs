@@ -57,6 +57,9 @@ pub struct IptablesDpiOptions {
     pub dpi_ports: String,
 }
 
+/// Upstream name for [`IptablesDpiOptions`]; imported code (hysteria2, urnetwork) uses it.
+pub type DpiTunnelOptions = IptablesDpiOptions;
+
 impl Default for IptablesDpiOptions {
     fn default() -> Self {
         Self {

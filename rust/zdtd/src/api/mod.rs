@@ -45,6 +45,7 @@ fn handle_programs_subroutes(stream: TcpStream, method: &str, path: &str, header
 
     match seg.get(2).copied() {
         Some("tgwsproxy") => routes::programs::tgwsproxy::handle(stream, method, seg.as_slice(), headers, body, services_running),
+        Some("urnetwork") => routes::programs::urnetwork::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("openvpn") => routes::programs::openvpn::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("amneziawg") => routes::programs::amneziawg::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("tun2socks") => routes::programs::tun2socks::handle(stream, method, seg.as_slice(), headers, body, services_running),
@@ -54,6 +55,7 @@ fn handle_programs_subroutes(stream: TcpStream, method: &str, path: &str, header
         Some("sing-box") => routes::programs::singbox::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("sing-box-lx") => routes::programs::singbox_lx::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("wireproxy") => routes::programs::wireproxy::handle(stream, method, seg.as_slice(), headers, body, services_running),
+        Some("hysteria2") => routes::programs::hysteria2::handle(stream, method, seg.as_slice(), headers, body, services_running),
         Some("nfqws2") | Some("byedpi") => {
             routes::programs::nfqws::handle(stream, method, seg.as_slice(), headers, body, services_running)
         }

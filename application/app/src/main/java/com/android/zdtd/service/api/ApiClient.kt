@@ -1,6 +1,7 @@
 package com.android.zdtd.service.api
 
 import com.android.zdtd.service.RootConfigManager
+import com.android.zdtd.service.io.moveAppListAssignments
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -11,6 +12,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.ConnectException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
@@ -35,6 +37,13 @@ class ApiClient(
     .connectTimeout(30, TimeUnit.SECONDS)
     .readTimeout(15, TimeUnit.MINUTES)
     .writeTimeout(15, TimeUnit.MINUTES)
+    .build()
+
+  private val urnetworkAuthHttp = http.newBuilder()
+    .callTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(14, TimeUnit.SECONDS)
+    .retryOnConnectionFailure(false)
+    .followRedirects(false)
     .build()
 
   private val jsonMedia = "application/json".toMediaType()
@@ -152,6 +161,19 @@ fun getRuntimeApplyStatus(): ApiModels.RuntimeApplyStatus {
     return if (jsonBool(obj, "ok", false)) null else obj.optString("error", "sing-box-lx config validation failed")
   }
 
+  fun createHysteria2Server(profile: String, server: String? = null): Boolean {
+    val path = "/api/programs/hysteria2/profiles/${enc(profile)}/servers"
+    val body = JSONObject()
+    val s = server?.trim().orEmpty()
+    if (s.isNotEmpty()) body.put("name", s)
+    return requestOk("POST", path, body)
+  }
+
+  fun deleteHysteria2Server(profile: String, server: String): Boolean {
+    val path = "/api/programs/hysteria2/profiles/${enc(profile)}/servers/${enc(server)}"
+    return requestOk("DELETE", path, null)
+  }
+
   fun createWireProxyServer(profile: String, server: String? = null): Boolean {
     val path = "/api/programs/wireproxy/profiles/${enc(profile)}/servers"
     val body = JSONObject()
@@ -174,6 +196,28 @@ fun getRuntimeApplyStatus(): ApiModels.RuntimeApplyStatus {
     val body = JSONObject().put("content", content)
     return requestOk("PUT", path, body)
   }
+
+  // Pin the connection for the whole move, including readback and restoration.
+  internal fun saveAppListWithRemovals(
+    targetPath: String,
+    targetContent: String,
+    removalsByPath: Map<String, Set<String>>,
+    baseUrl: String,
+    token: String,
+    log: (String, String) -> Unit,
+  ): Boolean = moveAppListAssignments(
+    targetPath,
+    targetContent,
+    removalsByPath,
+    readSnapshot = { path ->
+      val response = requestJson("GET", path, null, baseUrl, token)
+      if (response?.opt("ok") == true) response.opt("content") as? String else null
+    },
+    writeSnapshot = { path, text ->
+      requestJson("PUT", path, JSONObject().put("content", text), baseUrl, token)?.opt("ok") == true
+    },
+    log = log,
+  )
 
   fun getDaemonSettings(): ApiModels.DaemonSettings {
     val obj = requestJson("GET", "/api/setting", null)
@@ -205,21 +249,25 @@ fun getRuntimeApplyStatus(): ApiModels.RuntimeApplyStatus {
     enabled: Boolean,
     target: String,
     singboxProfile: String = "",
+    singboxLxProfile: String = "",
     wireproxyProfile: String = "",
     captureAll: Boolean? = null,
   ): ApiModels.DaemonSettings {
     val safeTarget = when (target.trim().lowercase()) {
       "operaproxy", "opera-proxy", "opera_proxy" -> "operaproxy"
       "singbox", "sing-box", "sing_box" -> "singbox"
+      "singbox-lx", "sing-box-lx", "sing_box_lx" -> "singbox-lx"
       "wireproxy", "wire-proxy", "wire_proxy" -> "wireproxy"
       else -> ""
     }
     val safeProfile = if (safeTarget == "singbox") singboxProfile.trim() else ""
+    val safeLxProfile = if (safeTarget == "singbox-lx") singboxLxProfile.trim() else ""
     val safeWireproxyProfile = if (safeTarget == "wireproxy") wireproxyProfile.trim() else ""
     val body = JSONObject()
       .put("hotspot_t2s_enabled", enabled)
       .put("hotspot_t2s_target", safeTarget)
       .put("hotspot_t2s_singbox_profile", safeProfile)
+      .put("hotspot_t2s_singbox_lx_profile", safeLxProfile)
       .put("hotspot_t2s_wireproxy_profile", safeWireproxyProfile)
     if (enabled) body.put("ip_forward_enabled", true)
     captureAll?.let { body.put("hotspot_t2s_capture_all", it) }
@@ -319,6 +367,11 @@ fun getRuntimeApplyStatus(): ApiModels.RuntimeApplyStatus {
 
   fun getSingBoxProfiles(): List<ApiModels.SingBoxProfileChoice> {
     val obj = requestJson("GET", "/api/programs/sing-box/profiles", null)
+    return ApiModels.parseSingBoxProfiles(obj)
+  }
+
+  fun getSingBoxLxProfiles(): List<ApiModels.SingBoxProfileChoice> {
+    val obj = requestJson("GET", "/api/programs/sing-box-lx/profiles", null)
     return ApiModels.parseSingBoxProfiles(obj)
   }
 
@@ -586,19 +639,32 @@ private fun isOkJsonOrSuccess(text: String): Boolean {
     return jsonBool(obj, "ok", true)
   }
 
-  private fun requestJson(method: String, path: String, body: JSONObject?): JSONObject? {
+  private fun requestJson(
+    method: String,
+    path: String,
+    body: JSONObject?,
+    requestedBaseUrl: String = baseUrlProvider(),
+    token: String? = null,
+  ): JSONObject? {
     // 1) Try normal HTTP.
-    val baseUrl = baseUrlProvider().trimEnd('/').ifEmpty { "h" + "ttp://127.0.0.1:1006" }
+    val baseUrl = requestedBaseUrl.trimEnd('/').ifEmpty { "h" + "ttp://127.0.0.1:1006" }
+    val urnetworkAuth = method == "POST" && path.startsWith("/api/programs/urnetwork/auth/")
+    if (urnetworkAuth && !isLocalBaseUrl(baseUrl) && !baseUrl.startsWith("https://", ignoreCase = true)) {
+      throw IOException("URnetwork sign-in requires a local or HTTPS daemon connection")
+    }
     try {
       val url = baseUrl + path
-      val req = buildRequest(method, url, body)
-      http.newCall(req).execute().use { resp ->
+      val req = buildRequest(method, url, body, (token ?: tokenProvider()).trim())
+      val client = if (urnetworkAuth) urnetworkAuthHttp else http
+      client.newCall(req).execute().use { resp ->
         val text = resp.body?.string().orEmpty()
         if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}: ${text.take(120)}")
         return parseJsonOrThrow(text)
       }
     } catch (e: Throwable) {
       if (!isLocalBaseUrl(baseUrl)) throw e
+      // Retrying after a read timeout could send a second code or re-submit a consumed code.
+      if (urnetworkAuth && e !is ConnectException) throw e
       // 2) Root-proxy fallback.
       val raw = when (method.uppercase()) {
         "GET", "HEAD" -> rootManager.proxyGet(path)
@@ -633,8 +699,7 @@ private fun isOkJsonOrSuccess(text: String): Boolean {
     }
   }
 
-  private fun buildRequest(method: String, url: String, body: JSONObject?): Request {
-    val token = tokenProvider().trim()
+  private fun buildRequest(method: String, url: String, body: JSONObject?, token: String): Request {
     val b = Request.Builder().url(url)
     if (token.isNotEmpty()) {
       b.header("Authorization", "Bearer $token")
@@ -650,10 +715,9 @@ private fun isOkJsonOrSuccess(text: String): Boolean {
   }
 
   private fun isLocalBaseUrl(baseUrl: String): Boolean {
-    val value = baseUrl.trim().lowercase()
-    return value.startsWith("http://127.0.0.1") ||
-      value.startsWith("http://localhost") ||
-      value.startsWith("http://[::1]")
+    val url = runCatching { java.net.URI(baseUrl) }.getOrNull() ?: return false
+    return url.scheme.equals("http", ignoreCase = true) &&
+      url.host?.lowercase() in setOf("127.0.0.1", "localhost", "[::1]")
   }
 
   private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")

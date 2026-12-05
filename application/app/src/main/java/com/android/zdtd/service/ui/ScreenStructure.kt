@@ -22,13 +22,31 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.android.zdtd.service.AppLanguageSupport
+import com.android.zdtd.service.RootConfigManager
+
+/**
+ * True when the app is effectively Russian: either an explicit Russian mode,
+ * or auto mode following a Russian system locale. Shared by features that are
+ * shown only to one language group (support author link, URnetwork).
+ */
+@Composable
+internal fun rememberIsRussianAppLanguage(): Boolean {
+  val context = LocalContext.current
+  val configuration = LocalConfiguration.current
+  val root = remember(context) { RootConfigManager(context.applicationContext) }
+  return AppLanguageSupport.isRussianAppLanguage(root.getAppLanguageMode(), configuration)
+}
 
 /**
  * One canonical content padding for all root tool/profile screens.
@@ -239,4 +257,3 @@ internal fun SettingsSwitchCard(
     },
   )
 }
-

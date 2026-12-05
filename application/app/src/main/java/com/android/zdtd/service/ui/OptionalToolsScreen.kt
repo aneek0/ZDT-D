@@ -1,6 +1,7 @@
 package com.android.zdtd.service.ui
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -14,7 +15,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CloudDownload
@@ -23,7 +23,6 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.DownloadDone
 import androidx.compose.material.icons.outlined.Extension
-import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -71,15 +70,50 @@ fun OptionalToolsScreen(
   components: List<ApiModels.Component>,
   rootComponentStates: Map<String, RootBinaryComponentState>,
   actions: ZdtdActions,
+  onOpenUrnetwork: () -> Unit,
   topContentPadding: Dp = 0.dp,
   bottomContentPadding: Dp = 0.dp,
 ) {
   var releasesTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+  val isRussian = rememberIsRussianAppLanguage()
+  val urnetwork = RootBinaryComponentCatalog.urnetwork
   val eligibleReleases = remember { ToolReleaseCatalog.eligibleIds(ToolReleaseCatalog.currentAbi()) }
+  var binaryVersions by remember { mutableStateOf<Map<String, String>>(emptyMap()) }
+  var pendingVersions by remember { mutableStateOf<Set<String>>(emptySet()) }
 
   LaunchedEffect(Unit) {
     actions.refreshOptionalTools()
   }
+
+  LaunchedEffect(components, rootComponentStates, tgWsProxyState.installed, singBoxLxState.installed) {
+    val ids = buildList {
+      if (tgWsProxyState.installed) add("tgwsproxy")
+      if (singBoxLxState.installed) add("sing-box-lx")
+      RootBinaryComponentCatalog.moduleComponents.forEach { spec ->
+        val local = rootComponentStates[spec.id]
+        val installed = (local?.isWorking == true && local.installed) ||
+          local?.installed == true ||
+          components.firstOrNull { it.id == spec.id }?.installed == true
+        if (installed) add(spec.id)
+      }
+    }
+    ids.forEach { id ->
+      pendingVersions = pendingVersions + id
+      actions.readBinaryVersions(id) { versions ->
+        if (versions.isNotEmpty()) binaryVersions = binaryVersions + (id to versions.values.joinToString(" / ") { it })
+        pendingVersions = pendingVersions - id
+      }
+    }
+  }
+
+  @Composable
+  fun versionLoading(componentId: String): Boolean = componentId in pendingVersions
+
+  @Composable
+  fun versionText(componentId: String): String =
+    binaryVersions[componentId]?.takeIf { it.isNotBlank() }
+      ?: if (versionLoading(componentId)) stringResource(R.string.tool_version_checking)
+      else stringResource(R.string.tool_version_unknown)
 
   LazyColumn(
     modifier = Modifier.fillMaxSize(),
@@ -94,6 +128,8 @@ fun OptionalToolsScreen(
         state = tgWsProxyState,
         onInstall = actions::installTgWsProxy,
         onRemove = actions::removeTgWsProxy,
+        binaryVersion = versionText("tgwsproxy"),
+        versionLoading = versionLoading("tgwsproxy"),
       )
     }
     item(key = "sing-box-lx") {
@@ -101,20 +137,31 @@ fun OptionalToolsScreen(
         state = singBoxLxState,
         onInstall = actions::installSingBoxLx,
         onRemove = actions::removeSingBoxLx,
+        binaryVersion = versionText("sing-box-lx"),
+        versionLoading = versionLoading("sing-box-lx"),
       )
     }
     RootBinaryComponentCatalog.moduleComponents.forEach { spec ->
+      val isUrnetwork = spec == urnetwork
+      val daemonState = components.firstOrNull { it.id == spec.id }
+      val localState = rootComponentStates[spec.id] ?: RootBinaryComponentState(id = spec.id)
+      val installed = if (localState.isWorking || (isUrnetwork && localState.statusResolved)) {
+        localState.installed
+      } else {
+        daemonState?.installed ?: localState.installed
+      }
+      if (isUrnetwork && (!spec.supportsDevice() || (isRussian && !installed))) return@forEach
       item(key = "component-${spec.id}") {
-        val daemonState = components.firstOrNull { it.id == spec.id }
-        val localState = rootComponentStates[spec.id] ?: RootBinaryComponentState(id = spec.id)
-        val installed = if (localState.isWorking) localState.installed else daemonState?.installed ?: localState.installed
         GenericRootComponentCard(
           title = spec.displayName,
           iconRes = programIconRes(spec.id),
           state = localState,
           installed = installed,
+          binaryVersion = versionText(spec.id),
+          versionLoading = versionLoading(spec.id),
           onInstall = { actions.installRootComponent(spec.id) },
           onRemove = { actions.removeRootComponent(spec.id) },
+          onOpenSettings = onOpenUrnetwork.takeIf { isUrnetwork },
           onShowReleases = if (spec.id in eligibleReleases) {
             { releasesTarget = spec.id to spec.displayName }
           } else null,
@@ -128,6 +175,7 @@ fun OptionalToolsScreen(
     ToolReleasesDialog(
       componentId = target.first,
       title = target.second,
+      installedVersion = versionText(target.first),
       actions = actions,
       onDismiss = { releasesTarget = null },
     )
@@ -148,6 +196,8 @@ private fun TgWsProxyUtilityCard(
   state: TgWsProxyComponentState,
   onInstall: () -> Unit,
   onRemove: () -> Unit,
+  binaryVersion: String,
+  versionLoading: Boolean,
 ) {
   OptionalBinaryUtilityCard(
     title = stringResource(R.string.tg_ws_proxy_title),
@@ -162,6 +212,8 @@ private fun TgWsProxyUtilityCard(
     isDownloading = state.stage == TgWsProxyComponentStage.DOWNLOADING,
     selectedAbi = state.selectedAbi,
     installedVersion = state.installedVersion,
+    binaryVersion = binaryVersion,
+    versionLoading = versionLoading,
     errorText = state.errorMessage,
     onInstall = onInstall,
     onRemove = onRemove,
@@ -173,6 +225,8 @@ private fun SingBoxLxUtilityCard(
   state: SingBoxLxComponentState,
   onInstall: () -> Unit,
   onRemove: () -> Unit,
+  binaryVersion: String,
+  versionLoading: Boolean,
 ) {
   OptionalBinaryUtilityCard(
     title = stringResource(R.string.sing_box_lx_title),
@@ -188,6 +242,8 @@ private fun SingBoxLxUtilityCard(
     isDownloading = state.stage == SingBoxLxComponentStage.DOWNLOADING,
     selectedAbi = state.selectedAbi,
     installedVersion = state.installedVersion,
+    binaryVersion = binaryVersion,
+    versionLoading = versionLoading,
     errorText = singBoxLxErrorText(state),
     onInstall = onInstall,
     onRemove = onRemove,
@@ -200,8 +256,11 @@ private fun GenericRootComponentCard(
   @DrawableRes iconRes: Int? = null,
   state: RootBinaryComponentState,
   installed: Boolean,
+  binaryVersion: String,
+  versionLoading: Boolean,
   onInstall: () -> Unit,
   onRemove: () -> Unit,
+  onOpenSettings: (() -> Unit)? = null,
   onShowReleases: (() -> Unit)? = null,
 ) {
   val statusText = when {
@@ -227,9 +286,12 @@ private fun GenericRootComponentCard(
     isDownloading = state.stage == RootBinaryComponentStage.DOWNLOADING,
     selectedAbi = state.selectedAbi,
     installedVersion = state.installedVersion,
+    binaryVersion = binaryVersion,
+    versionLoading = versionLoading,
     errorText = state.errorMessage,
     onInstall = onInstall,
     onRemove = onRemove,
+    onOpenSettings = onOpenSettings,
     onShowReleases = onShowReleases,
   )
 }
@@ -249,26 +311,28 @@ private fun OptionalBinaryUtilityCard(
   isDownloading: Boolean,
   selectedAbi: String,
   installedVersion: String,
+  binaryVersion: String,
+  versionLoading: Boolean,
   errorText: String?,
   onInstall: () -> Unit,
   onRemove: () -> Unit,
+  onOpenSettings: (() -> Unit)? = null,
   onShowReleases: (() -> Unit)? = null,
 ) {
   val accentColor = if (installed) Color(0xFF22C55E) else MaterialTheme.colorScheme.primary
   Card(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(horizontal = 12.dp),
-    shape = RoundedCornerShape(22.dp),
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(20.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.40f)),
+    border = BorderStroke(1.dp, accentColor.copy(alpha = 0.34f)),
   ) {
     Column(
       modifier = Modifier
         .fillMaxWidth()
-        .padding(horizontal = 14.dp, vertical = 14.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+        .padding(14.dp)
+        .animateContentSize(),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
       Row(
         modifier = Modifier.fillMaxWidth(),
@@ -277,16 +341,15 @@ private fun OptionalBinaryUtilityCard(
       ) {
         Surface(
           modifier = Modifier.size(58.dp),
-          color = accentColor.copy(alpha = 0.14f),
+          color = accentColor.copy(alpha = 0.18f),
           contentColor = accentColor,
-          shape = CircleShape,
-          border = BorderStroke(1.dp, accentColor.copy(alpha = 0.36f)),
+          shape = RoundedCornerShape(18.dp),
         ) {
           Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (iconRes != null) {
-              Icon(painterResource(iconRes), contentDescription = null, modifier = Modifier.size(29.dp))
+              Icon(painterResource(iconRes), contentDescription = null, modifier = Modifier.size(30.dp))
             } else {
-              Icon(icon, contentDescription = null, modifier = Modifier.size(29.dp))
+              Icon(icon, contentDescription = null, modifier = Modifier.size(30.dp))
             }
           }
         }
@@ -300,8 +363,10 @@ private fun OptionalBinaryUtilityCard(
           )
           Text(
             text = description,
-            style = MaterialTheme.typography.bodySmall,
+            style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.70f),
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -312,6 +377,8 @@ private fun OptionalBinaryUtilityCard(
         statusText = statusText,
         selectedAbi = selectedAbi,
         installedVersion = installedVersion,
+        binaryVersion = binaryVersion,
+        versionLoading = versionLoading,
         accentColor = accentColor,
       )
 
@@ -333,7 +400,9 @@ private fun OptionalBinaryUtilityCard(
       }
 
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .animateContentSize(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
       ) {
@@ -343,16 +412,21 @@ private fun OptionalBinaryUtilityCard(
           }
         }
         if (installed) {
+          val settingsEnabled = onOpenSettings != null && !isWorking
           Button(
-            onClick = onInstall,
-            enabled = !isWorking,
+            onClick = { onOpenSettings?.invoke() },
+            enabled = settingsEnabled,
             modifier = Modifier
               .weight(1f)
-              .tvFocusHighlight(RoundedCornerShape(18.dp), !isWorking),
+              .tvFocusHighlight(RoundedCornerShape(18.dp), settingsEnabled),
           ) {
-            Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.size(8.dp))
-            Text(stringResource(R.string.optional_tools_download_again))
+            if (onOpenSettings == null) {
+              Icon(Icons.Outlined.DownloadDone, contentDescription = null, modifier = Modifier.size(18.dp))
+              Spacer(Modifier.size(8.dp))
+              Text(stringResource(R.string.optional_tools_status_installed))
+            } else {
+              Text(stringResource(R.string.urnetwork_tab_settings))
+            }
           }
           OutlinedButton(
             onClick = onRemove,
@@ -426,9 +500,12 @@ private fun OptionalToolStatusPill(
   statusText: String,
   selectedAbi: String,
   installedVersion: String,
+  binaryVersion: String,
+  versionLoading: Boolean,
   accentColor: Color,
 ) {
   Surface(
+    modifier = Modifier.animateContentSize(),
     color = accentColor.copy(alpha = 0.14f),
     contentColor = accentColor,
     border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f)),
@@ -452,8 +529,21 @@ private fun OptionalToolStatusPill(
       if (selectedAbi.isNotBlank()) {
         Text("• $selectedAbi", style = MaterialTheme.typography.labelMedium)
       }
-      if (installedVersion.isNotBlank()) {
-        Text("• $installedVersion", style = MaterialTheme.typography.labelMedium)
+      if (installed) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          if (versionLoading) {
+            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = accentColor)
+          }
+          Text(
+            "• $binaryVersion",
+            style = MaterialTheme.typography.labelMedium,
+            color = if (binaryVersion == stringResource(R.string.tool_version_unknown))
+              MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f) else accentColor,
+          )
+        }
       }
     }
   }

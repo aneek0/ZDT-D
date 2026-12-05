@@ -7,10 +7,6 @@ use std::{fs::{self, OpenOptions}, os::unix::process::CommandExt, path::{Path, P
 
 
 use super::model::*;
-#[cfg(test)]
-use super::config::{resolve_remote_lines, split_openvpn_inline_comment};
-#[cfg(test)]
-use super::profile::normalize_setting_value;
 
 pub(super) fn spawn_openvpn(plan: &ProfilePlan) -> Result<()> {
     if openvpn_profile_process_running(plan) {
@@ -107,8 +103,10 @@ pub fn main_pids_exact() -> Vec<i32> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::config::{resolve_remote_lines, split_openvpn_inline_comment};
-    use super::super::profile::normalize_setting_value;
+    use super::super::{
+        config::{resolve_remote_lines, split_openvpn_inline_comment},
+        profile::normalize_setting_value,
+    };
 
     #[test]
     fn old_setting_defaults_endpoint_resolution_on() {

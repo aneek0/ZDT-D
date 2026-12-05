@@ -1,3 +1,5 @@
 package com.android.zdtd.service
 
-object NotificationEvent
+sealed class NotificationEvent {
+  data object RequestPostNotificationsPermission : NotificationEvent()
+}

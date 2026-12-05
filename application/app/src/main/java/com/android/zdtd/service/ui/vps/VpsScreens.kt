@@ -12,6 +12,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import com.android.zdtd.service.ui.EmptyStateCard
 import com.android.zdtd.service.ui.ScreenIntroHeader
+import com.android.zdtd.service.ui.rememberIsRussianAppLanguage
 import com.android.zdtd.service.ui.rememberScreenContentPadding
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -24,6 +25,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -74,6 +76,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -101,6 +104,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -140,7 +144,12 @@ import com.android.zdtd.service.vps.VpsServer
 import com.android.zdtd.service.vps.VpsServiceKind
 import com.android.zdtd.service.vps.VpsServiceProfile
 import com.android.zdtd.service.vps.VpsServiceState
+import com.android.zdtd.service.vps.UrnetworkSetupUiState
 import com.android.zdtd.service.vps.VpsSshAuth
+import com.android.zdtd.service.vps.VpsUrnetworkLocationOption
+import com.android.zdtd.service.vps.VpsUrnetworkProviderOption
+import com.android.zdtd.service.vps.VpsUrnetworkSettings
+import com.android.zdtd.service.vps.VpsUrnetworkSetupStep
 import com.android.zdtd.service.vps.VpsViewModel
 import java.io.File
 import java.net.URLEncoder
@@ -272,12 +281,15 @@ fun VpsServerDetailsScreen(
   onOpenTerminal: () -> Unit,
   topContentPadding: Dp = 0.dp,
   bottomContentPadding: Dp = 0.dp,
+  urnetworkCallbacks: UrnetworkUiCallbacks,
 ) {
   val server = viewModel.server(serverId)
   val metrics by viewModel.metrics.collectAsState()
   val services by viewModel.serviceStates.collectAsState()
   val serviceLoads by viewModel.serviceLoads.collectAsState()
   val operation by viewModel.operation.collectAsState()
+  val urnetworkSetup by viewModel.urnetworkSetup.collectAsState()
+  val russianLocale = rememberIsRussianAppLanguage()
   var removeTarget by remember { mutableStateOf<VpsServiceKind?>(null) }
   var variantTarget by remember { mutableStateOf<VpsServiceKind?>(null) }
   var logs by remember { mutableStateOf<String?>(null) }
@@ -353,6 +365,13 @@ fun VpsServerDetailsScreen(
     )
   }
 
+  if (urnetworkSetup.step != VpsUrnetworkSetupStep.NONE) {
+    UrnetworkSetupDialog(
+      state = urnetworkSetup,
+      callbacks = urnetworkCallbacks,
+    )
+  }
+
   if (server == null) {
     VpsEmptyState(stringResource(R.string.vps_server_not_found), "")
     return
@@ -393,7 +412,12 @@ fun VpsServerDetailsScreen(
         onRetry = { viewModel.loadServices(serverId, silent = true) },
       ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-          VpsServiceKind.entries.forEach { kind ->
+          VpsServiceKind.entries
+            .filter { kind ->
+              kind != VpsServiceKind.URNETWORK || !russianLocale ||
+                (states[kind]?.installed == true)
+            }
+            .forEach { kind ->
             val state = states[kind] ?: VpsServiceState(kind, installed = false, active = false)
             VpsServiceCard(
               kind = kind,
@@ -401,8 +425,14 @@ fun VpsServerDetailsScreen(
               enabled = currentMetrics.reachability == VpsReachability.ONLINE && currentMetrics.supportedPlatform,
               onOpen = { if (state.installed) onOpenService(kind) },
               onInstall = {
-                if (kind == VpsServiceKind.OPENVPN) variantTarget = kind
-                else viewModel.installService(serverId, kind)
+                when (kind) {
+                  VpsServiceKind.OPENVPN -> variantTarget = kind
+                  VpsServiceKind.URNETWORK -> {
+                    urnetworkCallbacks.startSetup(serverId)
+                    urnetworkCallbacks.loadCountries()
+                  }
+                  else -> viewModel.installService(serverId, kind)
+                }
               },
               onSwitchVariant = { variantTarget = kind },
               onRestart = { viewModel.restartService(serverId, kind) },
@@ -429,6 +459,7 @@ fun VpsServiceScreen(
   onOpenProfile: (String) -> Unit,
   topContentPadding: Dp = 0.dp,
   bottomContentPadding: Dp = 0.dp,
+  urnetworkCallbacks: UrnetworkUiCallbacks,
 ) {
   val profilesMap by viewModel.profiles.collectAsState()
   val services by viewModel.serviceStates.collectAsState()
@@ -436,6 +467,7 @@ fun VpsServiceScreen(
   val profileLoads by viewModel.profileLoads.collectAsState()
   val metricsMap by viewModel.metrics.collectAsState()
   val operation by viewModel.operation.collectAsState()
+  val urnetworkSetup by viewModel.urnetworkSetup.collectAsState()
   val profileKey = VpsViewModel.profileKey(serverId, kind)
   val profiles = profilesMap[profileKey].orEmpty()
   val state = services[serverId].orEmpty().firstOrNull { it.kind == kind }
@@ -454,6 +486,16 @@ fun VpsServiceScreen(
     onStopOrDispose { viewModel.stopServiceMonitoring(serverId, kind) }
   }
 
+  LaunchedEffect(serverId, kind) {
+    if (kind == VpsServiceKind.URNETWORK) {
+      urnetworkCallbacks.loadSettings(serverId)
+      urnetworkCallbacks.loadCountries()
+      if (urnetworkSetup.exitInfo == null) {
+        urnetworkCallbacks.checkExit(serverId)
+      }
+    }
+  }
+
   if (operation.shouldShowConsole()) {
     VpsOperationScreen(
       operation = operation,
@@ -468,6 +510,7 @@ fun VpsServiceScreen(
   if (showCreate) {
     CreateVpsProfileDialog(
       kind = kind,
+      suggestedHysteriaPort = profilesMap[VpsViewModel.profileKey(serverId, VpsServiceKind.XRAY)]?.firstOrNull()?.port,
       busy = operation.running || !serverOnline,
       onDismiss = { showCreate = false },
       onCreate = { name, port, mode, domain, email, snis ->
@@ -498,46 +541,57 @@ fun VpsServiceScreen(
       VpsHeaderCard(
         title = serviceTitle(kind),
         description = serviceDescription(kind),
-        actionText = if (kind == VpsServiceKind.DNSCRYPT) null else stringResource(R.string.vps_create_profile),
+        actionText = if (kind == VpsServiceKind.DNSCRYPT || kind == VpsServiceKind.URNETWORK) null else stringResource(R.string.vps_create_profile),
         actionEnabled = serverOnline,
         onAction = { showCreate = true },
       )
     }
-    item {
-      VpsLoadTransition(
-        state = contentLoad,
-        loadingText = stringResource(if (kind == VpsServiceKind.DNSCRYPT) R.string.vps_loading_service else R.string.vps_loading_profiles),
-        onRetry = {
-          if (kind == VpsServiceKind.DNSCRYPT) viewModel.loadServices(serverId, silent = true)
-          else viewModel.loadProfiles(serverId, kind, silent = true)
-        },
-      ) {
-        if (kind == VpsServiceKind.DNSCRYPT) {
-          ManagedDnscryptCard(
-            state = state,
-            enabled = serverOnline,
-            onRestart = { viewModel.restartService(serverId, kind) },
-            onLogs = { viewModel.loadLogs(serverId, kind, null) { logs = it } },
-            horizontalPadding = 0.dp,
-          )
-        } else if (profiles.isEmpty()) {
-          VpsEmptyState(
-            stringResource(R.string.vps_no_profiles),
-            stringResource(R.string.vps_no_profiles_hint),
-            horizontalPadding = 0.dp,
-          )
-        } else {
-          Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            profiles.forEach { profile ->
-              VpsProfileCard(
-                profile = profile,
-                enabled = serverOnline,
-                onClick = { onOpenProfile(profile.id) },
-                onRestart = { viewModel.restartService(serverId, kind, profile.id) },
-                onLogs = { viewModel.loadLogs(serverId, kind, profile.id) { logs = it } },
-                onDelete = { deleteTarget = profile },
-                horizontalPadding = 0.dp,
-              )
+    if (kind == VpsServiceKind.URNETWORK) {
+      item {
+        UrnetworkSettingsCard(
+          serverId = serverId,
+          setup = urnetworkSetup,
+          enabled = serverOnline,
+          callbacks = urnetworkCallbacks,
+        )
+      }
+    } else {
+      item {
+        VpsLoadTransition(
+          state = contentLoad,
+          loadingText = stringResource(if (kind == VpsServiceKind.DNSCRYPT) R.string.vps_loading_service else R.string.vps_loading_profiles),
+          onRetry = {
+            if (kind == VpsServiceKind.DNSCRYPT) viewModel.loadServices(serverId, silent = true)
+            else viewModel.loadProfiles(serverId, kind, silent = true)
+          },
+        ) {
+          if (kind == VpsServiceKind.DNSCRYPT) {
+            ManagedDnscryptCard(
+              state = state,
+              enabled = serverOnline,
+              onRestart = { viewModel.restartService(serverId, kind) },
+              onLogs = { viewModel.loadLogs(serverId, kind, null) { logs = it } },
+              horizontalPadding = 0.dp,
+            )
+          } else if (profiles.isEmpty()) {
+            VpsEmptyState(
+              stringResource(R.string.vps_no_profiles),
+              stringResource(R.string.vps_no_profiles_hint),
+              horizontalPadding = 0.dp,
+            )
+          } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              profiles.forEach { profile ->
+                VpsProfileCard(
+                  profile = profile,
+                  enabled = serverOnline,
+                  onClick = { onOpenProfile(profile.id) },
+                  onRestart = { viewModel.restartService(serverId, kind, profile.id) },
+                  onLogs = { viewModel.loadLogs(serverId, kind, profile.id) { logs = it } },
+                  onDelete = { deleteTarget = profile },
+                  horizontalPadding = 0.dp,
+                )
+              }
             }
           }
         }
@@ -640,8 +694,8 @@ fun VpsProfileScreen(
       onShare = { shareConfig(context, result) },
       onOpenExternal = { openConfigExternally(context, result) },
       onImport = {
-        if (actions != null) {
-          importConfigIntoZdtd(
+        when {
+          actions != null -> importConfigIntoZdtd(
             context, actions, server, profile, result,
             singBoxLxInstalled = singBoxLxInstalled,
             singBoxLxStatusResolved = singBoxLxStatusResolved,
@@ -722,6 +776,725 @@ fun VpsProfileScreen(
         }
       }
     }
+  }
+}
+
+/** UI actions for the URnetwork setup wizard and exit settings. */
+data class UrnetworkUiCallbacks(
+  val startSetup: (String) -> Unit,
+  val setEmail: (String) -> Unit,
+  val sendCode: () -> Unit,
+  val setCode: (String) -> Unit,
+  val verifyCode: () -> Unit,
+  val setShare: (Boolean) -> Unit,
+  val chooseRouting: (Boolean) -> Unit,
+  val dismissSetup: () -> Unit,
+  val checkExit: (String) -> Unit,
+  val setRouting: (String, Boolean) -> Unit,
+  val updateSettings: (VpsUrnetworkSettings) -> Unit,
+  val saveSettings: (String, VpsUrnetworkSettings) -> Unit,
+  val saveSettingsFromSetup: () -> Unit,
+  val loadSettings: (String) -> Unit,
+  val loadCountries: () -> Unit,
+  val loadProviders: (String) -> Unit,
+  val chooseExit: (VpsUrnetworkLocationOption?, VpsUrnetworkProviderOption?) -> Unit,
+  val clearPickerError: () -> Unit,
+) {
+  companion object {
+    fun from(viewModel: VpsViewModel): UrnetworkUiCallbacks = UrnetworkUiCallbacks(
+      startSetup = { serverId -> viewModel.startUrnetworkSetup(serverId) },
+      setEmail = { email -> viewModel.setUrnetworkEmail(email) },
+      sendCode = { viewModel.sendUrnetworkCode() },
+      setCode = { code -> viewModel.setUrnetworkCode(code) },
+      verifyCode = { viewModel.verifyUrnetworkCode() },
+      setShare = { share -> viewModel.setUrnetworkShare(share) },
+      chooseRouting = { enable -> viewModel.chooseUrnetworkRouting(enable) },
+      dismissSetup = { viewModel.dismissUrnetworkSetup() },
+      checkExit = { serverId -> viewModel.checkUrnetworkExit(serverId) },
+      setRouting = { serverId, enable -> viewModel.setUrnetworkRouting(serverId, enable) },
+      updateSettings = { settings -> viewModel.updateUrnetworkSettings(settings) },
+      saveSettings = { serverId, settings -> viewModel.saveUrnetworkSettings(serverId, settings) },
+      saveSettingsFromSetup = { viewModel.saveUrnetworkSettingsFromSetup() },
+      loadSettings = { serverId -> viewModel.loadUrnetworkSettings(serverId) },
+      loadCountries = { viewModel.loadUrnetworkCountries() },
+      loadProviders = { locationId -> viewModel.loadUrnetworkProviders(locationId) },
+      chooseExit = { location, provider -> viewModel.chooseUrnetworkExit(location, provider) },
+      clearPickerError = { viewModel.clearUrnetworkPickerError() },
+    )
+  }
+}
+
+/** Country/provider picker for the URnetwork exit. */
+@Composable
+fun UrnetworkExitPickerDialog(
+  locations: List<VpsUrnetworkLocationOption>,
+  providers: List<VpsUrnetworkProviderOption>,
+  selectedCountry: String,
+  selectedProviderId: String,
+  loading: Boolean,
+  error: String?,
+  onSelectCountry: (VpsUrnetworkLocationOption) -> Unit,
+  onSelectProvider: (VpsUrnetworkProviderOption) -> Unit,
+  onAuto: () -> Unit,
+  onDismiss: () -> Unit,
+  onClearError: () -> Unit,
+) {
+  val selectedLocation = locations.firstOrNull {
+    it.name.equals(selectedCountry, ignoreCase = true) || it.countryCode.equals(selectedCountry, ignoreCase = true)
+  }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text(stringResource(R.string.urnetwork_picker_title)) },
+    text = {
+      Column(
+        modifier = Modifier
+          .heightIn(max = 520.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        val summary = listOfNotNull(
+          selectedCountry.takeIf { it.isNotBlank() },
+          selectedProviderId.takeIf { it.isNotBlank() },
+        ).joinToString(" · ").ifBlank { stringResource(R.string.urnetwork_picker_auto) }
+        Text(
+          stringResource(R.string.urnetwork_picker_selected, summary),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FilledTonalButton(onClick = onAuto, modifier = Modifier.fillMaxWidth()) {
+          Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_picker_auto))
+        }
+        if (loading) {
+          Row(verticalAlignment = Alignment.CenterVertically) {
+            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.urnetwork_picker_loading), style = MaterialTheme.typography.bodySmall)
+          }
+        }
+        error?.takeIf { it.isNotBlank() }?.let { message ->
+          Text(
+            stringResource(R.string.urnetwork_picker_error, message),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (selectedLocation != null) {
+              TextButton(onClick = { onSelectCountry(selectedLocation) }) {
+                Text(stringResource(R.string.urnetwork_picker_retry))
+              }
+            }
+            TextButton(onClick = onClearError) {
+              Text(stringResource(R.string.urnetwork_picker_clear))
+            }
+          }
+        }
+        Text(
+          stringResource(R.string.urnetwork_picker_country_section),
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+        )
+        if (locations.isEmpty() && !loading) {
+          Text(
+            stringResource(R.string.urnetwork_picker_empty),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          locations.forEach { location ->
+            val isSelected = selectedLocation?.id == location.id
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                  if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                )
+                .clickable(enabled = !loading) { onSelectCountry(location) }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = listOfNotNull(
+                  location.name.takeIf { it.isNotBlank() },
+                  location.countryCode.takeIf { it.isNotBlank() },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f),
+              )
+              Text(
+                text = location.providerCount.toString(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+        Text(
+          stringResource(R.string.urnetwork_picker_provider_section),
+          style = MaterialTheme.typography.titleSmall,
+          fontWeight = FontWeight.SemiBold,
+        )
+        if (providers.isEmpty() && !loading) {
+          Text(
+            stringResource(R.string.urnetwork_picker_empty),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          providers.forEach { provider ->
+            val isSelected = provider.id.isNotBlank() && provider.id == selectedProviderId
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(
+                  if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                  else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                )
+                .clickable(enabled = !loading) { onSelectProvider(provider) }
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text(
+                text = listOfNotNull(
+                  provider.id.takeIf { it.isNotBlank() },
+                  provider.name.takeIf { it.isNotBlank() },
+                ).joinToString(" · "),
+                style = MaterialTheme.typography.bodyMedium,
+              )
+            }
+          }
+        }
+      }
+    },
+    confirmButton = {
+      TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
+    },
+  )
+}
+
+/** Compact, scrollable editor for the URnetwork exit configuration. */
+@Composable
+fun UrnetworkSettingsFields(
+  settings: VpsUrnetworkSettings,
+  onChange: (VpsUrnetworkSettings) -> Unit,
+  enabled: Boolean,
+) {
+  Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Text(
+      stringResource(R.string.urnetwork_settings_fields_title),
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+    )
+    OutlinedTextField(
+      value = settings.country.orEmpty(),
+      onValueChange = { onChange(settings.copy(country = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_country)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.region.orEmpty(),
+      onValueChange = { onChange(settings.copy(region = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_region)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.city.orEmpty(),
+      onValueChange = { onChange(settings.copy(city = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_city)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.providerId.orEmpty(),
+      onValueChange = { onChange(settings.copy(providerId = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_provider_id)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    Text(
+      stringResource(R.string.urnetwork_settings_provider_id_hint),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    OutlinedTextField(
+      value = settings.socksAddr.orEmpty(),
+      onValueChange = { onChange(settings.copy(socksAddr = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_socks_addr)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.maxMemory.orEmpty(),
+      onValueChange = { onChange(settings.copy(maxMemory = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_max_memory)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.apiUrl.orEmpty(),
+      onValueChange = { onChange(settings.copy(apiUrl = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_api_url)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+      value = settings.platformUrl.orEmpty(),
+      onValueChange = { onChange(settings.copy(platformUrl = it)) },
+      label = { Text(stringResource(R.string.urnetwork_settings_platform_url)) },
+      singleLine = true,
+      enabled = enabled,
+      modifier = Modifier.fillMaxWidth(),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+      Checkbox(
+        checked = settings.noPortMapping,
+        onCheckedChange = { onChange(settings.copy(noPortMapping = it)) },
+        enabled = enabled,
+      )
+      Text(stringResource(R.string.urnetwork_settings_no_port_mapping), style = MaterialTheme.typography.bodyMedium)
+    }
+    Text(
+      stringResource(R.string.urnetwork_settings_unique_note),
+      style = MaterialTheme.typography.bodySmall,
+      color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+  }
+}
+
+@Composable
+fun UrnetworkSetupDialog(
+  state: UrnetworkSetupUiState,
+  callbacks: UrnetworkUiCallbacks,
+) {
+  val onEmailChange = callbacks.setEmail
+  val onSendCode = callbacks.sendCode
+  val onCodeChange = callbacks.setCode
+  val onVerify = callbacks.verifyCode
+  val onSettingsChange = callbacks.updateSettings
+  val onSaveSettings = callbacks.saveSettingsFromSetup
+  val onShare = callbacks.setShare
+  val onRouting = callbacks.chooseRouting
+  val onDismiss = callbacks.dismissSetup
+  val step = state.step
+  val busy = state.busy
+  var showExitPicker by remember { mutableStateOf(false) }
+  var advancedExpanded by remember { mutableStateOf(false) }
+  LaunchedEffect(step) {
+    if (step == VpsUrnetworkSetupStep.SETTINGS) callbacks.loadCountries()
+  }
+  // "Back" from settings re-shows the code step locally; a successful verification
+  // replaces the JWT and takes the wizard forward again without resending e-mail.
+  var settingsBackToCode by remember { mutableStateOf(false) }
+  LaunchedEffect(step, state.jwt) { settingsBackToCode = false }
+  val shownStep = if (step == VpsUrnetworkSetupStep.SETTINGS && settingsBackToCode) VpsUrnetworkSetupStep.CODE else step
+  val title = when (shownStep) {
+    VpsUrnetworkSetupStep.EMAIL -> stringResource(R.string.urnetwork_setup_email_title)
+    VpsUrnetworkSetupStep.CODE -> stringResource(R.string.urnetwork_setup_code_title)
+    VpsUrnetworkSetupStep.SETTINGS -> stringResource(R.string.urnetwork_setup_settings_title)
+    VpsUrnetworkSetupStep.SHARE -> stringResource(R.string.urnetwork_setup_share_title)
+    VpsUrnetworkSetupStep.ROUTING -> stringResource(R.string.urnetwork_setup_routing_title)
+    VpsUrnetworkSetupStep.DONE -> stringResource(R.string.urnetwork_setup_done)
+    else -> stringResource(R.string.vps_service_urnetwork)
+  }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    icon = { Icon(painter = painterResource(R.drawable.ic_tool_urnetwork), contentDescription = null) },
+    title = { Text(title) },
+    text = {
+      Column(
+        modifier = Modifier
+          .heightIn(max = 460.dp)
+          .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+      ) {
+        when (shownStep) {
+          VpsUrnetworkSetupStep.NONE -> Unit
+          VpsUrnetworkSetupStep.EMAIL -> {
+            Text(stringResource(R.string.urnetwork_setup_email_body), style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(
+              value = state.email.orEmpty(),
+              onValueChange = onEmailChange,
+              label = { Text(stringResource(R.string.urnetwork_setup_email_hint)) },
+              singleLine = true,
+              enabled = !busy,
+              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+              modifier = Modifier.fillMaxWidth(),
+            )
+            Text(
+              stringResource(R.string.urnetwork_setup_email_example),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.66f),
+            )
+          }
+          VpsUrnetworkSetupStep.CODE -> {
+            Text(stringResource(R.string.urnetwork_setup_code_body), style = MaterialTheme.typography.bodyMedium)
+            OutlinedTextField(
+              value = state.code.orEmpty(),
+              onValueChange = onCodeChange,
+              label = { Text(stringResource(R.string.urnetwork_setup_code_hint)) },
+              singleLine = true,
+              enabled = !busy,
+              modifier = Modifier.fillMaxWidth(),
+            )
+            TextButton(enabled = !busy, onClick = onSendCode) {
+              Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(stringResource(R.string.urnetwork_setup_code_resend))
+            }
+          }
+          VpsUrnetworkSetupStep.SETTINGS -> {
+            Text(stringResource(R.string.urnetwork_setup_settings_body), style = MaterialTheme.typography.bodyMedium)
+            val selection = listOfNotNull(
+              state.settings.country.takeIf { it.isNotBlank() },
+              state.settings.providerId.takeIf { it.isNotBlank() },
+            ).joinToString(" · ").ifBlank { stringResource(R.string.urnetwork_picker_auto) }
+            Text(
+              stringResource(R.string.urnetwork_picker_selected, selection),
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Button(
+              enabled = !busy,
+              onClick = { showExitPicker = true },
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Icon(Icons.Outlined.Dns, contentDescription = null, modifier = Modifier.size(17.dp))
+              Spacer(Modifier.width(6.dp))
+              Text(stringResource(R.string.urnetwork_picker_choose_button))
+            }
+            TextButton(onClick = { advancedExpanded = !advancedExpanded }) {
+              Text(stringResource(if (advancedExpanded) R.string.urnetwork_settings_advanced_hide else R.string.urnetwork_settings_advanced))
+            }
+            if (advancedExpanded) {
+              UrnetworkSettingsFields(
+                settings = state.settings,
+                onChange = onSettingsChange,
+                enabled = !busy,
+              )
+            }
+          }
+          VpsUrnetworkSetupStep.SHARE -> Text(stringResource(R.string.urnetwork_setup_share_body), style = MaterialTheme.typography.bodyMedium)
+          VpsUrnetworkSetupStep.ROUTING -> Text(stringResource(R.string.urnetwork_setup_routing_body), style = MaterialTheme.typography.bodyMedium)
+          VpsUrnetworkSetupStep.INSTALL, VpsUrnetworkSetupStep.DONE -> {
+            if (busy) {
+              Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(10.dp))
+                Text(stringResource(R.string.urnetwork_setup_installing))
+              }
+            } else {
+              Text(
+                stringResource(if (shownStep == VpsUrnetworkSetupStep.DONE) R.string.urnetwork_setup_done else R.string.urnetwork_setup_installing),
+                style = MaterialTheme.typography.bodyMedium,
+              )
+            }
+          }
+        }
+        state.info?.takeIf { it.isNotBlank() }?.let { info ->
+          Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        state.error?.takeIf { it.isNotBlank() }?.let { error ->
+          Text(
+            stringResource(R.string.urnetwork_error_prefix, error),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+          )
+        }
+      }
+    },
+    confirmButton = {
+      when (shownStep) {
+        VpsUrnetworkSetupStep.EMAIL -> Button(
+          enabled = !busy && state.email.orEmpty().isNotBlank(),
+          onClick = onSendCode,
+        ) {
+          if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+          else Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_setup_email_send))
+        }
+        VpsUrnetworkSetupStep.CODE -> Button(
+          enabled = !busy && state.code.orEmpty().isNotBlank(),
+          onClick = onVerify,
+        ) {
+          if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+          else Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_setup_code_verify))
+        }
+        VpsUrnetworkSetupStep.SETTINGS -> Button(enabled = !busy, onClick = onSaveSettings) {
+          if (busy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+          else Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_setup_settings_next))
+        }
+        VpsUrnetworkSetupStep.SHARE -> Button(enabled = !busy, onClick = { onShare(true) }) {
+          Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_setup_share_yes))
+        }
+        VpsUrnetworkSetupStep.ROUTING -> Button(enabled = !busy, onClick = { onRouting(true) }) {
+          Icon(Icons.Outlined.Router, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_setup_routing_yes))
+        }
+        else -> TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_close)) }
+      }
+    },
+    dismissButton = {
+      when (shownStep) {
+        VpsUrnetworkSetupStep.EMAIL, VpsUrnetworkSetupStep.CODE -> OutlinedButton(enabled = !busy, onClick = onDismiss) {
+          Text(stringResource(R.string.action_cancel))
+        }
+        VpsUrnetworkSetupStep.SETTINGS -> OutlinedButton(enabled = !busy, onClick = { settingsBackToCode = true }) {
+          Text(stringResource(R.string.urnetwork_setup_settings_back))
+        }
+        VpsUrnetworkSetupStep.SHARE -> OutlinedButton(enabled = !busy, onClick = { onShare(false) }) {
+          Text(stringResource(R.string.urnetwork_setup_share_no))
+        }
+        VpsUrnetworkSetupStep.ROUTING -> OutlinedButton(enabled = !busy, onClick = { onRouting(false) }) {
+          Text(stringResource(R.string.urnetwork_setup_routing_no))
+        }
+        else -> Unit
+      }
+    },
+  )
+
+  if (showExitPicker) {
+    UrnetworkExitPickerDialog(
+      locations = state.locations,
+      providers = state.providers,
+      selectedCountry = state.settings.country,
+      selectedProviderId = state.settings.providerId,
+      loading = state.pickerLoading,
+      error = state.pickerError,
+      onSelectCountry = { location ->
+        onSettingsChange(state.settings.copy(country = location.name, providerId = ""))
+        callbacks.clearPickerError()
+        callbacks.loadProviders(location.id)
+      },
+      onSelectProvider = { provider ->
+        val location = state.locations.firstOrNull {
+          it.name.equals(state.settings.country, ignoreCase = true) || it.countryCode.equals(state.settings.country, ignoreCase = true)
+        }
+        onSettingsChange(
+          state.settings.copy(
+            country = location?.name ?: state.settings.country,
+            providerId = provider.id,
+          ),
+        )
+        callbacks.chooseExit(location, provider)
+        showExitPicker = false
+      },
+      onAuto = {
+        onSettingsChange(state.settings.copy(country = "", providerId = ""))
+        callbacks.chooseExit(null, null)
+        showExitPicker = false
+      },
+      onDismiss = { showExitPicker = false },
+      onClearError = callbacks.clearPickerError,
+    )
+  }
+}
+
+@Composable
+private fun UrnetworkSettingsCard(
+  serverId: String,
+  setup: UrnetworkSetupUiState,
+  enabled: Boolean,
+  callbacks: UrnetworkUiCallbacks,
+) {
+  val exit = setup.exitInfo
+  val connected = exit?.connected == true
+  val busy = setup.busy
+  val canEdit = enabled && !busy
+  val settings = setup.settings
+  var savedNotice by remember { mutableStateOf(false) }
+  var showExitPicker by remember { mutableStateOf(false) }
+  var advancedExpanded by remember { mutableStateOf(false) }
+  LaunchedEffect(settings, setup.error) { savedNotice = false }
+
+  val address = exit?.ip.orEmpty()
+  val country = listOfNotNull(
+    exit?.country?.takeIf { it.isNotBlank() },
+    exit?.countryCode?.takeIf { it.isNotBlank() },
+  ).joinToString(" · ")
+  val yes = stringResource(R.string.urnetwork_setup_share_yes)
+  val no = stringResource(R.string.urnetwork_setup_share_no)
+
+  Card(
+    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+    shape = RoundedCornerShape(20.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.75f)),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+  ) {
+    Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+          painter = painterResource(R.drawable.ic_tool_urnetwork),
+          contentDescription = null,
+          modifier = Modifier.size(24.dp),
+        )
+        Spacer(Modifier.width(9.dp))
+        Text(
+          stringResource(R.string.urnetwork_settings_title),
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
+      }
+      Text(
+        stringResource(
+          R.string.urnetwork_settings_exit,
+          stringResource(if (connected) R.string.urnetwork_settings_exit_connected else R.string.urnetwork_settings_exit_disconnected),
+        ),
+        color = if (connected) Color(0xFF22C55E) else MaterialTheme.colorScheme.error,
+        fontWeight = FontWeight.SemiBold,
+      )
+      if (address.isNotBlank()) {
+        Text(stringResource(R.string.urnetwork_settings_status_ip, address), style = MaterialTheme.typography.bodySmall)
+      }
+      if (country.isNotBlank()) {
+        Text(stringResource(R.string.urnetwork_settings_status_country, country), style = MaterialTheme.typography.bodySmall)
+      }
+      Text(
+        stringResource(R.string.urnetwork_settings_share, if (settings.share) yes else no),
+        style = MaterialTheme.typography.bodySmall,
+      )
+      Text(
+        stringResource(R.string.urnetwork_settings_routing, if (settings.routing) yes else no),
+        style = MaterialTheme.typography.bodySmall,
+      )
+
+      val selection = listOfNotNull(
+        settings.country.takeIf { it.isNotBlank() },
+        settings.providerId.takeIf { it.isNotBlank() },
+      ).joinToString(" · ").ifBlank { stringResource(R.string.urnetwork_picker_auto) }
+      Text(
+        stringResource(R.string.urnetwork_picker_selected, selection),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+      Button(
+        enabled = canEdit,
+        onClick = { showExitPicker = true },
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Icon(Icons.Outlined.Dns, contentDescription = null, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(6.dp))
+        Text(stringResource(R.string.urnetwork_picker_choose_button))
+      }
+      TextButton(onClick = { advancedExpanded = !advancedExpanded }) {
+        Text(stringResource(if (advancedExpanded) R.string.urnetwork_settings_advanced_hide else R.string.urnetwork_settings_advanced))
+      }
+      if (advancedExpanded) {
+        UrnetworkSettingsFields(
+          settings = settings,
+          onChange = callbacks.updateSettings,
+          enabled = canEdit,
+        )
+      }
+
+      setup.info?.takeIf { it.isNotBlank() }?.let { info ->
+        Text(info, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+      }
+      setup.error?.takeIf { it.isNotBlank() }?.let { error ->
+        Text(
+          stringResource(R.string.urnetwork_error_prefix, error),
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+      if (savedNotice && setup.error.isNullOrBlank() && !busy) {
+        Text(
+          stringResource(R.string.urnetwork_settings_saved),
+          style = MaterialTheme.typography.bodySmall,
+          color = Color(0xFF22C55E),
+        )
+      }
+      if (busy) {
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+      }
+      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+          enabled = canEdit,
+          onClick = {
+            callbacks.saveSettings(serverId, settings)
+            savedNotice = true
+          },
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Outlined.Save, contentDescription = null, modifier = Modifier.size(17.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_settings_save))
+        }
+        OutlinedButton(
+          enabled = !busy,
+          onClick = { callbacks.checkExit(serverId) },
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(stringResource(R.string.urnetwork_settings_check))
+        }
+      }
+      FilledTonalButton(
+        enabled = !busy,
+        onClick = { callbacks.setRouting(serverId, !connected) },
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Text(stringResource(if (connected) R.string.urnetwork_settings_disable_routing else R.string.urnetwork_settings_enable_routing))
+      }
+    }
+  }
+
+  if (showExitPicker) {
+    UrnetworkExitPickerDialog(
+      locations = setup.locations,
+      providers = setup.providers,
+      selectedCountry = settings.country,
+      selectedProviderId = settings.providerId,
+      loading = setup.pickerLoading,
+      error = setup.pickerError,
+      onSelectCountry = { location ->
+        callbacks.updateSettings(settings.copy(country = location.name, providerId = ""))
+        callbacks.clearPickerError()
+        callbacks.loadProviders(location.id)
+      },
+      onSelectProvider = { provider ->
+        val location = setup.locations.firstOrNull {
+          it.name.equals(settings.country, ignoreCase = true) || it.countryCode.equals(settings.country, ignoreCase = true)
+        }
+        callbacks.updateSettings(
+          settings.copy(
+            country = location?.name ?: settings.country,
+            providerId = provider.id,
+          ),
+        )
+        callbacks.chooseExit(location, provider)
+        showExitPicker = false
+      },
+      onAuto = {
+        callbacks.updateSettings(settings.copy(country = "", providerId = ""))
+        callbacks.chooseExit(null, null)
+        showExitPicker = false
+      },
+      onDismiss = { showExitPicker = false },
+      onClearError = callbacks.clearPickerError,
+    )
   }
 }
 
@@ -947,6 +1720,7 @@ private const val VPS_PRIVATE_KEY_MAX_BYTES = 512 * 1024
 @Composable
 private fun CreateVpsProfileDialog(
   kind: VpsServiceKind,
+  suggestedHysteriaPort: Int?,
   busy: Boolean,
   onDismiss: () -> Unit,
   onCreate: (String, Int, String, String, String, List<String>) -> Unit,
@@ -955,6 +1729,7 @@ private fun CreateVpsProfileDialog(
   val defaultPort = when (kind) {
     VpsServiceKind.OPENVPN -> 1194
     VpsServiceKind.XRAY -> 443
+    VpsServiceKind.HYSTERIA2 -> suggestedHysteriaPort ?: 443
     VpsServiceKind.WIREPROXY -> 51820
     else -> 0
   }
@@ -962,14 +1737,16 @@ private fun CreateVpsProfileDialog(
   var mode by remember { mutableStateOf(if (kind == VpsServiceKind.XRAY) "reality" else if (kind == VpsServiceKind.OPENVPN) "udp" else "default") }
   var domain by remember { mutableStateOf("") }
   var email by remember { mutableStateOf("") }
+  var hysteriaSni by remember(kind) { mutableStateOf("zdt-hysteria.local") }
   var xraySnis by remember(kind) { mutableStateOf(listOf("www.microsoft.com")) }
   var menu by remember { mutableStateOf(false) }
   val configuration = LocalConfiguration.current
   val requiresPublicTls = kind == VpsServiceKind.XRAY && (mode == "ws" || mode == "xhttp")
   val normalizedXraySnis = xraySnis.map(String::trim).filter(String::isNotBlank).distinct()
-  val requiresSni = kind == VpsServiceKind.XRAY && mode == "reality"
+  val requiresSni = (kind == VpsServiceKind.XRAY && mode == "reality") || kind == VpsServiceKind.HYSTERIA2
   val hasRequiredSni = when {
     kind == VpsServiceKind.XRAY && mode == "reality" -> normalizedXraySnis.isNotEmpty()
+    kind == VpsServiceKind.HYSTERIA2 -> hysteriaSni.isNotBlank()
     else -> true
   }
   val valid = name.isNotBlank() && port.toIntOrNull() in 1..65535 && (!requiresPublicTls || domain.isNotBlank()) && (!requiresSni || hasRequiredSni)
@@ -1044,6 +1821,8 @@ private fun CreateVpsProfileDialog(
             Spacer(Modifier.width(6.dp))
             Text(stringResource(R.string.vps_add_sni))
           }
+        } else if (kind == VpsServiceKind.HYSTERIA2) {
+          OutlinedTextField(hysteriaSni, { hysteriaSni = it.trim() }, label = { Text(stringResource(R.string.vps_sni)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
         }
         if (requiresPublicTls) {
           OutlinedTextField(domain, { domain = it.trim() }, label = { Text(stringResource(R.string.vps_domain)) }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -1053,6 +1832,9 @@ private fun CreateVpsProfileDialog(
             Text(stringResource(R.string.vps_xray_xhttp_hint), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
           }
         }
+        if (kind == VpsServiceKind.HYSTERIA2 && suggestedHysteriaPort != null) {
+          Text(stringResource(R.string.vps_shared_port_hint, suggestedHysteriaPort), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.primary)
+        }
       }
     },
     confirmButton = {
@@ -1061,6 +1843,7 @@ private fun CreateVpsProfileDialog(
         onClick = {
           val snis = when {
             kind == VpsServiceKind.XRAY && mode == "reality" -> normalizedXraySnis
+            kind == VpsServiceKind.HYSTERIA2 -> listOf(hysteriaSni.trim())
             else -> emptyList()
           }
           onCreate(name, port.toInt(), mode, domain, email, snis)
@@ -1975,7 +2758,9 @@ private fun ServiceIcon(kind: VpsServiceKind, accent: Color) {
   val drawable = when (kind) {
     VpsServiceKind.OPENVPN -> R.drawable.ic_tool_openvpn
     VpsServiceKind.XRAY -> R.drawable.ic_tool_sing_box
+    VpsServiceKind.HYSTERIA2 -> R.drawable.ic_tool_hysteria2
     VpsServiceKind.WIREPROXY -> R.drawable.ic_tool_wireproxy
+    VpsServiceKind.URNETWORK -> R.drawable.ic_tool_urnetwork
     VpsServiceKind.DNSCRYPT -> null
   }
   Surface(modifier = Modifier.size(54.dp), shape = CircleShape, color = accent.copy(alpha = 0.13f), contentColor = accent, border = BorderStroke(1.dp, accent.copy(alpha = 0.32f))) {
@@ -1991,7 +2776,9 @@ private fun serviceTitle(kind: VpsServiceKind): String = when (kind) {
   VpsServiceKind.DNSCRYPT -> stringResource(R.string.vps_service_dnscrypt)
   VpsServiceKind.OPENVPN -> stringResource(R.string.vps_service_openvpn)
   VpsServiceKind.XRAY -> stringResource(R.string.vps_service_xray)
+  VpsServiceKind.HYSTERIA2 -> stringResource(R.string.vps_service_hysteria2)
   VpsServiceKind.WIREPROXY -> stringResource(R.string.vps_service_wireproxy)
+  VpsServiceKind.URNETWORK -> stringResource(R.string.vps_service_urnetwork)
 }
 
 @Composable
@@ -1999,7 +2786,9 @@ private fun serviceDescription(kind: VpsServiceKind): String = when (kind) {
   VpsServiceKind.DNSCRYPT -> stringResource(R.string.vps_service_dnscrypt_desc)
   VpsServiceKind.OPENVPN -> stringResource(R.string.vps_service_openvpn_desc)
   VpsServiceKind.XRAY -> stringResource(R.string.vps_service_xray_desc)
+  VpsServiceKind.HYSTERIA2 -> stringResource(R.string.vps_service_hysteria2_desc)
   VpsServiceKind.WIREPROXY -> stringResource(R.string.vps_service_wireproxy_desc)
+  VpsServiceKind.URNETWORK -> stringResource(R.string.vps_service_urnetwork_desc)
 }
 
 @Composable
@@ -2116,7 +2905,18 @@ private fun importConfigIntoZdtd(
         }
       }
     }
+    VpsServiceKind.HYSTERIA2 -> {
+      actions.createNamedProfile("hysteria2", profileName) { created ->
+        if (created == null) return@createNamedProfile onDone(context.getString(R.string.create_failed))
+        actions.createHysteria2Server(created, "server") { serverName ->
+          if (serverName == null) return@createHysteria2Server onDone(context.getString(R.string.vps_import_failed))
+          val path = "/api/programs/hysteria2/profiles/${url(created)}/servers/${url(serverName)}/config"
+          actions.saveText(path, result.content) { ok -> onDone(context.getString(if (ok) R.string.vps_import_success else R.string.vps_import_failed)) }
+        }
+      }
+    }
     VpsServiceKind.DNSCRYPT -> onDone(context.getString(R.string.vps_import_failed))
+    VpsServiceKind.URNETWORK -> onDone(context.getString(R.string.vps_import_failed))
   }
 }
 

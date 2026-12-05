@@ -27,6 +27,7 @@ class VpsViewModel(application: Application) : AndroidViewModel(application) {
   private val store = VpsSecureStore(application)
   private val ssh = VpsSshClient()
   private val controller = VpsRemoteController(application, ssh)
+  private val authRepository = UrnetworkAuthRepository()
   private val root = RootConfigManager(application)
 
   private val _servers = MutableStateFlow(store.loadServers())
@@ -62,6 +63,9 @@ class VpsViewModel(application: Application) : AndroidViewModel(application) {
 
   private val _configResult = MutableStateFlow<VpsConfigResult?>(null)
   val configResult: StateFlow<VpsConfigResult?> = _configResult.asStateFlow()
+
+  private val _urnetworkSetup = MutableStateFlow(UrnetworkSetupUiState())
+  val urnetworkSetup: StateFlow<UrnetworkSetupUiState> = _urnetworkSetup.asStateFlow()
 
   private val monitorJobs = ConcurrentHashMap<String, Job>()
   private var lastServerStatePersistAt = 0L
@@ -251,13 +255,359 @@ class VpsViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
-  fun installService(serverId: String, kind: VpsServiceKind, variant: String = "normal") {
+  fun installService(
+    serverId: String,
+    kind: VpsServiceKind,
+    variant: String = "normal",
+    jwt: String? = null,
+    onSuccess: () -> Unit = {},
+    onFailure: (String) -> Unit = {},
+  ) {
     val server = server(serverId) ?: return
     runRemoteOperation(
       title = "Installing ${kind.wireId}",
-      block = { onLine -> controller.install(server, kind, variant, onLine) },
-      onSuccess = { loadServices(serverId) },
+      block = { onLine -> controller.install(server, kind, variant, onLine, jwt) },
+      onSuccess = {
+        loadServices(serverId)
+        onSuccess()
+      },
+      onFailure = onFailure,
     )
+  }
+
+  /** Open the guided URnetwork setup for a server. */
+  fun startUrnetworkSetup(serverId: String) {
+    val server = server(serverId) ?: return
+    _urnetworkSetup.value = UrnetworkSetupUiState(
+      step = VpsUrnetworkSetupStep.EMAIL,
+      serverId = serverId,
+      busy = true,
+    )
+    viewModelScope.launch {
+      val settings = runCatching { controller.getUrnetworkSettings(server) }
+        .getOrDefault(VpsUrnetworkSettings())
+      _urnetworkSetup.update { current ->
+        if (current.serverId == serverId) {
+          current.copy(settings = settings, share = settings.share, busy = false, error = null)
+        } else {
+          current
+        }
+      }
+    }
+  }
+
+  fun setUrnetworkEmail(email: String) {
+    _urnetworkSetup.update { it.copy(email = email, error = null) }
+  }
+
+  fun sendUrnetworkCode() {
+    val current = _urnetworkSetup.value
+    if (current.busy) return
+    val email = current.email.trim()
+    if (email.isBlank()) {
+      _urnetworkSetup.update { it.copy(error = "Введите e-mail") }
+      return
+    }
+    _urnetworkSetup.update { it.copy(busy = true, error = null, info = null) }
+    viewModelScope.launch {
+      authRepository.sendCode(email)
+        .onSuccess {
+          _urnetworkSetup.update {
+            it.copy(step = VpsUrnetworkSetupStep.CODE, busy = false, info = "Код отправлен. Проверьте почту.")
+          }
+        }
+        .onFailure { error ->
+          _urnetworkSetup.update { it.copy(busy = false, error = error.message ?: "Не удалось отправить код") }
+        }
+    }
+  }
+
+  fun setUrnetworkCode(code: String) {
+    _urnetworkSetup.update { it.copy(code = code, error = null) }
+  }
+
+  /** Verify the code; the JWT lives only in [urnetworkSetup] and is never persisted. */
+  fun verifyUrnetworkCode() {
+    val current = _urnetworkSetup.value
+    if (current.busy) return
+    val code = current.code.trim()
+    if (code.isBlank()) {
+      _urnetworkSetup.update { it.copy(error = "Введите код из письма") }
+      return
+    }
+    _urnetworkSetup.update { it.copy(busy = true, error = null) }
+    viewModelScope.launch {
+      authRepository.verifyCode(current.email.trim(), code)
+        .onSuccess { jwt ->
+          _urnetworkSetup.update {
+            it.copy(jwt = jwt, step = VpsUrnetworkSetupStep.SETTINGS, busy = false, error = null)
+          }
+        }
+        .onFailure { error ->
+          _urnetworkSetup.update { it.copy(busy = false, error = error.message ?: "Не удалось подтвердить код") }
+        }
+    }
+  }
+
+  fun setUrnetworkShare(share: Boolean) {
+    if (_operation.value.running) return
+    val current = _urnetworkSetup.value
+    val serverId = current.serverId ?: return
+    val server = server(serverId) ?: return
+    val settings = current.settings.copy(share = share)
+    _urnetworkSetup.update { it.copy(share = share, settings = settings, busy = true) }
+    viewModelScope.launch {
+      // Persist the chosen share flag with the rest of the settings; install still
+      // applies its own share variant, so a failed write is not treated as fatal.
+      runCatching { controller.setUrnetworkSettings(server, settings) }
+      installUrnetworkWithShare(serverId, share)
+    }
+  }
+
+  private fun installUrnetworkWithShare(serverId: String, share: Boolean) {
+    val current = _urnetworkSetup.value
+    _urnetworkSetup.update {
+      it.copy(step = VpsUrnetworkSetupStep.INSTALL, share = share, busy = true, error = null, info = null)
+    }
+    installService(
+      serverId = serverId,
+      kind = VpsServiceKind.URNETWORK,
+      variant = if (share) "share" else "noshare",
+      jwt = current.jwt,
+      onSuccess = {
+        _urnetworkSetup.update { it.copy(step = VpsUrnetworkSetupStep.ROUTING, busy = false) }
+      },
+      onFailure = { message -> _urnetworkSetup.update { it.copy(busy = false, error = message) } },
+    )
+  }
+
+  fun updateUrnetworkSettings(settings: VpsUrnetworkSettings) {
+    _urnetworkSetup.update { it.copy(settings = settings, error = null) }
+  }
+
+  fun saveUrnetworkSettingsFromSetup() {
+    val current = _urnetworkSetup.value
+    if (current.busy || _operation.value.running) return
+    val serverId = current.serverId ?: return
+    val server = server(serverId) ?: return
+    val settings = current.settings
+    _urnetworkSetup.update { it.copy(busy = true, error = null, info = null) }
+    viewModelScope.launch {
+      val written = runCatching { controller.setUrnetworkSettings(server, settings) }
+      val message = when {
+        written.isFailure -> written.exceptionOrNull()?.message ?: "Не удалось сохранить настройки URnetwork"
+        written.getOrNull()?.successful == false ->
+          written.getOrNull()?.output?.takeIf { it.isNotBlank() } ?: "Не удалось сохранить настройки URnetwork"
+        else -> null
+      }
+      if (message != null) {
+        _urnetworkSetup.update { it.copy(busy = false, error = message) }
+        return@launch
+      }
+      if (settings.share) {
+        // The share flag is already known: skip the question and proceed to installation.
+        _urnetworkSetup.update { it.copy(step = VpsUrnetworkSetupStep.INSTALL) }
+        installUrnetworkWithShare(serverId, true)
+      } else {
+        _urnetworkSetup.update { it.copy(step = VpsUrnetworkSetupStep.SHARE, busy = false) }
+      }
+    }
+  }
+
+  fun loadUrnetworkSettings(serverId: String) {
+    val server = server(serverId) ?: return
+    if (_operation.value.running || _urnetworkSetup.value.busy) return
+    // The exit picker methods read serverId from this state; keep it in sync
+    // when settings are opened from the service screen (outside the setup wizard).
+    _urnetworkSetup.update { it.copy(serverId = serverId, busy = true, error = null) }
+    viewModelScope.launch {
+      runCatching { controller.getUrnetworkSettings(server) }
+        .onSuccess { settings ->
+          _urnetworkSetup.update { it.copy(settings = settings, busy = false, error = null) }
+        }
+        .onFailure { error ->
+          _urnetworkSetup.update {
+            it.copy(busy = false, error = error.message ?: "Не удалось загрузить настройки URnetwork")
+          }
+        }
+    }
+  }
+
+  fun saveUrnetworkSettings(serverId: String, settings: VpsUrnetworkSettings) {
+    if (_operation.value.running || _urnetworkSetup.value.busy) return
+    val server = server(serverId) ?: return
+    _urnetworkSetup.update { it.copy(serverId = serverId, settings = settings, busy = true, error = null, info = null) }
+    viewModelScope.launch {
+      startOperation("Saving URnetwork settings")
+      try {
+        val written = controller.setUrnetworkSettings(server, settings)
+        if (!written.successful) {
+          val message = written.output.ifBlank { "Не удалось сохранить настройки URnetwork" }
+          failOperation(message)
+          _urnetworkSetup.update { it.copy(busy = false, error = message) }
+          return@launch
+        }
+        // Same effect as restartService(serverId, VpsServiceKind.URNETWORK), but kept
+        // inside this operation so the exit check cannot race with the restart.
+        val restarted = controller.restart(server, VpsServiceKind.URNETWORK, null, ::consumeRemoteLine)
+        if (!restarted.successful) {
+          val message = restarted.output.ifBlank { "Не удалось перезапустить URnetwork" }
+          failOperation(message)
+          _urnetworkSetup.update { it.copy(busy = false, error = message) }
+          return@launch
+        }
+        val exitInfo = controller.checkUrnetworkExit(server, ::consumeRemoteLine)
+        finishOperation()
+        _urnetworkSetup.update {
+          it.copy(
+            settings = settings,
+            exitInfo = exitInfo,
+            busy = false,
+            error = null,
+            info = "Настройки URnetwork сохранены",
+          )
+        }
+        loadServices(serverId, silent = true)
+      } catch (error: Throwable) {
+        val message = error.message ?: "Не удалось сохранить настройки URnetwork"
+        failOperation(message)
+        _urnetworkSetup.update { it.copy(busy = false, error = message) }
+      }
+    }
+  }
+
+  /** Finish setup by choosing whether the server routes traffic through the exit. */
+  fun chooseUrnetworkRouting(enable: Boolean) {
+    if (_operation.value.running) return
+    val serverId = _urnetworkSetup.value.serverId ?: return
+    val server = server(serverId) ?: return
+    var exitInfo: VpsUrnetworkExitInfo? = null
+    _urnetworkSetup.update { it.copy(busy = true, error = null) }
+    runRemoteOperation(
+      title = "Configuring URnetwork routing",
+      block = { onLine ->
+        val configured = controller.configureUrnetworkExit(server, enable, onLine)
+        if (!configured.successful) return@runRemoteOperation configured
+        exitInfo = controller.checkUrnetworkExit(server, onLine)
+        configured
+      },
+      onSuccess = {
+        _urnetworkSetup.update {
+          it.copy(
+            step = VpsUrnetworkSetupStep.DONE,
+            share = enable,
+            exitInfo = exitInfo,
+            busy = false,
+            info = if (enable) "Трафик направляется через URnetwork" else "Маршрутизация через URnetwork отключена",
+          )
+        }
+        loadServices(serverId, silent = true)
+      },
+      onFailure = { message -> _urnetworkSetup.update { it.copy(busy = false, error = message) } },
+    )
+  }
+
+  fun dismissUrnetworkSetup() {
+    _urnetworkSetup.value = UrnetworkSetupUiState()
+  }
+
+  /** Refresh exit state for the service settings screen. */
+  fun checkUrnetworkExit(serverId: String) {
+    val server = server(serverId) ?: return
+    _urnetworkSetup.update { it.copy(busy = true, error = null, info = null) }
+    viewModelScope.launch {
+      runCatching { controller.checkUrnetworkExit(server) }
+        .onSuccess { info -> _urnetworkSetup.update { it.copy(exitInfo = info, busy = false) } }
+        .onFailure { error ->
+          _urnetworkSetup.update {
+            it.copy(
+              busy = false,
+              error = error.message ?: "Не удалось получить состояние URnetwork",
+            )
+          }
+        }
+    }
+  }
+
+  /** Toggle exit routing from the service settings screen. */
+  fun setUrnetworkRouting(serverId: String, enable: Boolean) {
+    val server = server(serverId) ?: return
+    runRemoteOperation(
+      title = "Configuring URnetwork routing",
+      block = { onLine -> controller.configureUrnetworkExit(server, enable, onLine) },
+      onSuccess = {
+        checkUrnetworkExit(serverId)
+        loadServices(serverId, silent = true)
+      },
+    )
+  }
+
+  /** Load exit countries for the URnetwork exit picker. */
+  fun loadUrnetworkCountries() {
+    val serverId = _urnetworkSetup.value.serverId ?: return
+    val server = server(serverId) ?: return
+    _urnetworkSetup.update { it.copy(pickerLoading = true, pickerError = null) }
+    viewModelScope.launch {
+      runCatching { controller.listUrnetworkCountries(server) }
+        .onSuccess { locations ->
+          _urnetworkSetup.update {
+            it.copy(
+              locations = locations,
+              pickerLoading = false,
+              pickerError = if (locations.isEmpty()) "Не удалось получить список стран" else null,
+            )
+          }
+        }
+        .onFailure { error ->
+          _urnetworkSetup.update {
+            it.copy(
+              pickerLoading = false,
+              pickerError = error.message ?: "Не удалось загрузить список стран",
+            )
+          }
+        }
+    }
+  }
+
+  /** Load providers for a chosen exit country. */
+  fun loadUrnetworkProviders(locationId: String) {
+    val serverId = _urnetworkSetup.value.serverId ?: return
+    val server = server(serverId) ?: return
+    _urnetworkSetup.update { it.copy(pickerLoading = true) }
+    viewModelScope.launch {
+      runCatching { controller.listUrnetworkProviders(server, locationId) }
+        .onSuccess { providers ->
+          _urnetworkSetup.update { it.copy(providers = providers, pickerLoading = false) }
+        }
+        .onFailure { error ->
+          _urnetworkSetup.update {
+            it.copy(
+              pickerLoading = false,
+              pickerError = error.message ?: "Не удалось загрузить список провайдеров",
+            )
+          }
+        }
+    }
+  }
+
+  /** Apply the selected exit country and provider to the settings being edited. */
+  fun chooseUrnetworkExit(
+    location: VpsUrnetworkLocationOption?,
+    provider: VpsUrnetworkProviderOption?,
+  ) {
+    _urnetworkSetup.update { current ->
+      current.copy(
+        settings = current.settings.copy(
+          country = location?.name.orEmpty(),
+          providerId = provider?.id.orEmpty(),
+        ),
+        pickerError = null,
+      )
+    }
+  }
+
+  fun clearUrnetworkPickerError() {
+    _urnetworkSetup.update { it.copy(pickerError = null) }
   }
 
   fun removeService(serverId: String, kind: VpsServiceKind) {
@@ -506,32 +856,37 @@ class VpsViewModel(application: Application) : AndroidViewModel(application) {
     }
   }
 
+  private fun consumeRemoteLine(line: String) {
+    when {
+      line.startsWith("ZDT_STAGE=") -> updateStage(line.substringAfter('='))
+      line.startsWith("ZDT_CMD=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.COMMAND)
+      line.startsWith("ZDT_INFO=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.INFO)
+      line.startsWith("ZDT_WARNING=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.WARNING)
+      line.startsWith("ZDT_ERROR=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.ERROR)
+      line.startsWith("ZDT_ROLLBACK=") -> {
+        appendConsole(line.substringAfter('='), VpsConsoleEntryType.ROLLBACK)
+        _operation.value = _operation.value.copy(rolledBack = true)
+      }
+      line.startsWith("ZDT_FAILED_STAGE=") || line.startsWith("ZDT_COMMIT=") || line.startsWith("ZDT_BACKUP=") -> Unit
+      else -> appendConsole(line, VpsConsoleEntryType.OUTPUT)
+    }
+  }
+
   private fun runRemoteOperation(
     title: String,
     block: suspend ((String) -> Unit) -> VpsCommandResult,
     onSuccess: () -> Unit = {},
+    onFailure: (String) -> Unit = {},
   ) {
     if (_operation.value.running) return
     viewModelScope.launch {
       startOperation(title)
       val result = runCatching {
-        block { line ->
-          when {
-            line.startsWith("ZDT_STAGE=") -> updateStage(line.substringAfter('='))
-            line.startsWith("ZDT_CMD=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.COMMAND)
-            line.startsWith("ZDT_INFO=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.INFO)
-            line.startsWith("ZDT_WARNING=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.WARNING)
-            line.startsWith("ZDT_ERROR=") -> appendConsole(line.substringAfter('='), VpsConsoleEntryType.ERROR)
-            line.startsWith("ZDT_ROLLBACK=") -> {
-              appendConsole(line.substringAfter('='), VpsConsoleEntryType.ROLLBACK)
-              _operation.value = _operation.value.copy(rolledBack = true)
-            }
-            line.startsWith("ZDT_FAILED_STAGE=") || line.startsWith("ZDT_COMMIT=") || line.startsWith("ZDT_BACKUP=") -> Unit
-            else -> appendConsole(line, VpsConsoleEntryType.OUTPUT)
-          }
-        }
+        block(::consumeRemoteLine)
       }.getOrElse {
-        failOperation(it.message ?: "Operation failed")
+        val message = it.message ?: "Operation failed"
+        failOperation(message)
+        onFailure(message)
         return@launch
       }
       if (result.successful) {
@@ -539,7 +894,9 @@ class VpsViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess()
       } else {
         val failedStage = result.output.lineSequence().firstOrNull { it.startsWith("ZDT_FAILED_STAGE=") }?.substringAfter('=')
-        failOperation(result.output.lineSequence().firstOrNull { it.startsWith("ZDT_ERROR=") }?.substringAfter('=') ?: result.output.ifBlank { "Operation failed" }, failedStage)
+        val message = result.output.lineSequence().firstOrNull { it.startsWith("ZDT_ERROR=") }?.substringAfter('=') ?: result.output.ifBlank { "Operation failed" }
+        failOperation(message, failedStage)
+        onFailure(message)
       }
     }
   }

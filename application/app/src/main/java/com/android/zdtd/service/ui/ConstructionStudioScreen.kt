@@ -91,6 +91,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.Locale
 import com.android.zdtd.service.R
 import com.android.zdtd.service.RootConfigManager
@@ -99,8 +100,9 @@ import com.android.zdtd.service.api.ApiModels
 import com.android.zdtd.service.api.T2sApiClient
 import com.android.zdtd.service.api.T2sPollResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -221,6 +223,7 @@ fun ConstructionStudioScreen(
   // is restored on next open instead of being rebuilt from scratch.
   val density = LocalDensity.current
   val context = LocalContext.current
+  val lifecycle = LocalLifecycleOwner.current.lifecycle
   val rootManager = remember(context) { RootConfigManager(context) }
   val layoutPrefs = remember { context.getSharedPreferences("construction_studio_layout", android.content.Context.MODE_PRIVATE) }
   val nodeOffsets = remember { mutableStateMapOf<String, Offset>() }
@@ -262,11 +265,10 @@ fun ConstructionStudioScreen(
     }
   }
 
-  LaunchedEffect(Unit) {
-    while (isActive) {
+  LaunchedEffect(lifecycle, actions) {
+    lifecycle.pollWhileStarted(5_000L) {
       requestTraffic()
       requestConstructionEndpoints()
-      delay(5_000)
     }
   }
 
@@ -274,20 +276,22 @@ fun ConstructionStudioScreen(
     if (connectFromId != null) requestConstructionEndpoints()
   }
 
-  LaunchedEffect(report.t2sInstances) {
-    val ports = report.t2sInstances.map { it.webPort }.filter { it > 0 }.distinct()
+  val ports = remember(report.t2sInstances) {
+    report.t2sInstances.map { it.webPort }.filter { it > 0 }.distinct()
+  }
+  LaunchedEffect(lifecycle, rootManager, ports) {
     if (ports.isEmpty()) {
       t2sPolls = emptyMap()
       return@LaunchedEffect
     }
-    while (isActive) {
+    lifecycle.pollWhileStarted(1_500L) {
       val next = withContext(Dispatchers.IO) {
         ports.mapNotNull { port ->
+          currentCoroutineContext().ensureActive()
           runCatching { port to T2sApiClient(rootManager, port).poll() }.getOrNull()
         }.toMap()
       }
       t2sPolls = next
-      delay(1_500)
     }
   }
 
@@ -638,9 +642,10 @@ fun ConstructionStudioScreen(
       val connectPort = connectFrom.id.substringAfter("t2s:", "").substringBefore(":").toIntOrNull()?.takeIf { it > 0 }
       val sourceT2sListenPort = connectPort?.let { webPort -> report.t2sInstances.firstOrNull { it.webPort == webPort }?.listenPort }
       val connectPoll = connectPort?.let { t2sPolls[it] }
+      val sourceProtocol = connectPoll?.state?.instance?.proxyProtocol
       val connectedAddrs = connectPoll?.state?.backends?.map { it.addr }?.toSet().orEmpty()
-      val connectCandidates = remember(constructionEndpoints, connectedAddrs, report.proxyEndpoints, sourceT2sListenPort) {
-        mergeConstructionCandidates(constructionEndpoints, connectedAddrs, report.proxyEndpoints, sourceT2sListenPort)
+      val connectCandidates = remember(constructionEndpoints, connectedAddrs, report.proxyEndpoints, sourceT2sListenPort, sourceProtocol) {
+        mergeConstructionCandidates(constructionEndpoints, connectedAddrs, report.proxyEndpoints, sourceT2sListenPort, sourceProtocol)
       }
 
       fun finishT2sBackend(endpoint: ApiModels.ConstructionProxyEndpointCandidate, disconnect: Boolean) {
@@ -653,8 +658,10 @@ fun ConstructionStudioScreen(
           val latestPolls = withContext(Dispatchers.IO) {
             val client = T2sApiClient(rootManager, port)
             val host = endpoint.host.ifBlank { "127.0.0.1" }
-            val addr = "$host:${endpoint.port}"
-            runCatching { if (disconnect) client.removeBackend(addr) else client.addBackend(host, endpoint.port) }
+            runCatching {
+              if (disconnect) client.removeBackend(constructionEndpointAddress(endpoint))
+              else client.addBackend(host, endpoint.port, protocol = sourceProtocol)
+            }
             runCatching { client.recheckBackends() }
             if (!disconnect) {
               emptyMap()
@@ -686,11 +693,10 @@ fun ConstructionStudioScreen(
           connectFromId = null
         },
         onPick = { candidate ->
-          val host = candidate.host.ifBlank { "127.0.0.1" }
-          val connected = connectPoll?.state?.backends?.any { it.addr == "$host:${candidate.port}" || it.addr.endsWith(":${candidate.port}") } == true
+          val connected = constructionEndpointAddress(candidate) in connectedAddrs
           when {
             connected -> finishT2sBackend(candidate, disconnect = true)
-            candidate.running -> finishT2sBackend(candidate, disconnect = false)
+            canAddConstructionEndpoint(candidate) -> finishT2sBackend(candidate, disconnect = false)
             else -> connectFromId = null
           }
         },
@@ -712,6 +718,7 @@ fun ConstructionStudioScreen(
     StudioAppsBottomSheet(
       group = group,
       programName = displayProgramName(programs, group.programId),
+      programs = programs,
       actions = actions,
       onSaved = { requestTraffic() },
       onDismiss = { selectedGroup = null },
@@ -721,6 +728,7 @@ fun ConstructionStudioScreen(
     VpnAppsBottomSheet(
       vpn = vpn,
       programName = displayProgramName(programs, vpn.ownerProgram),
+      programs = programs,
       actions = actions,
       onSaved = { requestTraffic() },
       onDismiss = { selectedVpn = null },
@@ -1384,8 +1392,7 @@ private fun StudioConnectSheet(
         Text(stringResource(R.string.construction_studio_connect_picker_empty), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f))
       }
       candidates.forEach { endpoint ->
-        val host = endpoint.host.ifBlank { "127.0.0.1" }
-        val connected = connectedAddrs.any { it == "$host:${endpoint.port}" || it.endsWith(":${endpoint.port}") }
+        val connected = constructionEndpointAddress(endpoint) in connectedAddrs
         val accent = programColor(endpoint.programId)
         Surface(
           modifier = Modifier.fillMaxWidth(),
@@ -1425,16 +1432,34 @@ private fun StudioConnectSheet(
   }
 }
 
+private fun constructionEndpointSupportsProtocol(kind: String, protocol: String?): Boolean =
+  when (val normalized = kind.lowercase()) {
+    "mixed" -> protocol == "socks5" || protocol == "http"
+    "t2s" -> protocol == "socks5" // This is the input, not the instance's upstream.
+    else -> protocol == normalized
+  }
+
+private fun constructionEndpointAddress(endpoint: ApiModels.ConstructionProxyEndpointCandidate): String {
+  val host = endpoint.host.ifBlank { "127.0.0.1" }.removeSurrounding("[", "]")
+  return if (':' in host) "[$host]:${endpoint.port}" else "$host:${endpoint.port}"
+}
+
+private fun isConfiguredH3Endpoint(endpoint: ApiModels.ConstructionProxyEndpointCandidate): Boolean =
+  endpoint.programId == "myproxy" && endpoint.kind == "h3"
+
+private fun canAddConstructionEndpoint(endpoint: ApiModels.ConstructionProxyEndpointCandidate): Boolean =
+  endpoint.running || isConfiguredH3Endpoint(endpoint)
+
 private fun mergeConstructionCandidates(
   candidates: List<ApiModels.ConstructionProxyEndpointCandidate>,
   connectedAddrs: Set<String>,
   proxyEndpoints: List<ApiModels.TrafficBackendPort>,
   sourceT2sListenPort: Int?,
+  sourceProtocol: String?,
 ): List<ApiModels.ConstructionProxyEndpointCandidate> {
   val byAddr = LinkedHashMap<String, ApiModels.ConstructionProxyEndpointCandidate>()
   fun putBest(candidate: ApiModels.ConstructionProxyEndpointCandidate) {
-    val host = candidate.host.ifBlank { "127.0.0.1" }
-    val key = "$host:${candidate.port}"
+    val key = constructionEndpointAddress(candidate)
     val prev = byAddr[key]
     if (prev == null || constructionCandidatePriority(candidate) < constructionCandidatePriority(prev)) {
       byAddr[key] = candidate
@@ -1444,12 +1469,12 @@ private fun mergeConstructionCandidates(
     .asSequence()
     .filter { it.enabled }
     .filterNot { normalizeRouteProgramId(it.programId) == "t2s" && sourceT2sListenPort != null && it.port == sourceT2sListenPort }
+    .filter { candidate ->
+      constructionEndpointSupportsProtocol(candidate.kind, sourceProtocol) &&
+        (canAddConstructionEndpoint(candidate) || constructionEndpointAddress(candidate) in connectedAddrs)
+    }
     .forEach(::putBest)
   return byAddr.values
-    .filter { candidate ->
-      val host = candidate.host.ifBlank { "127.0.0.1" }
-      candidate.running || connectedAddrs.any { it == "$host:${candidate.port}" || it.endsWith(":${candidate.port}") }
-    }
     .sortedWith(compareBy<ApiModels.ConstructionProxyEndpointCandidate> { !it.running }.thenBy { constructionEndpointTitle(it, proxyEndpoints) }.thenBy { it.port })
 }
 
@@ -1474,7 +1499,7 @@ private fun constructionEndpointTitle(
   if (label != null) return label
   return listOfNotNull(endpoint.profile, endpoint.server?.let(::constructionServerDisplayName))
     .joinToString(" / ")
-    .ifBlank { endpoint.label.ifBlank { "${endpoint.host.ifBlank { "127.0.0.1" }}:${endpoint.port}" } }
+    .ifBlank { endpoint.label.ifBlank { constructionEndpointAddress(endpoint) } }
 }
 
 @Composable
@@ -1488,7 +1513,7 @@ private fun constructionEndpointSubtitle(
     val parts = mutableListOf<String>()
     parts += "t2s cascade"
     if (source.isNotBlank()) parts += source
-    parts += "${endpoint.host.ifBlank { "127.0.0.1" }}:${endpoint.port}"
+    parts += constructionEndpointAddress(endpoint)
     parts += when {
       connected -> stringResource(R.string.construction_studio_endpoint_status_connected)
       endpoint.running -> stringResource(R.string.construction_studio_endpoint_status_running)
@@ -1503,10 +1528,11 @@ private fun constructionEndpointSubtitle(
   val endpointName = if (resolved != null && !sameEndpointIdentity(endpoint, resolved)) "via $source" else source
   val parts = mutableListOf<String>()
   parts += endpointName
-  parts += "${endpoint.host.ifBlank { "127.0.0.1" }}:${endpoint.port}"
+  parts += constructionEndpointAddress(endpoint)
   parts += when {
     connected -> stringResource(R.string.construction_studio_endpoint_status_connected)
     endpoint.running -> stringResource(R.string.construction_studio_endpoint_status_running)
+    isConfiguredH3Endpoint(endpoint) -> stringResource(R.string.construction_studio_endpoint_status_unverified)
     else -> stringResource(R.string.construction_studio_endpoint_status_unavailable)
   }
   return parts.joinToString(" • ")
@@ -1752,6 +1778,7 @@ private fun StudioWarningsOverlay(warnings: List<String>, modifier: Modifier, on
 private fun StudioAppsBottomSheet(
   group: StudioAppGroup,
   programName: String,
+  programs: List<ApiModels.Program>,
   actions: ZdtdActions,
   onSaved: () -> Unit,
   onDismiss: () -> Unit,
@@ -1764,6 +1791,7 @@ private fun StudioAppsBottomSheet(
   var pickerTarget by remember(group.key) { mutableStateOf<ApiModels.AppAssignmentEntry?>(null) }
   var showSinglePicker by remember(group.key) { mutableStateOf(false) }
   var saving by remember { mutableStateOf(false) }
+  var saveFailed by remember(group.key) { mutableStateOf(false) }
   var selectedPackages by remember(group.key) { mutableStateOf(groupPackages(group)) }
   val compact = rememberIsCompactWidth() || rememberIsShortHeight()
 
@@ -1793,25 +1821,31 @@ private fun StudioAppsBottomSheet(
       title = stringResource(R.string.construction_studio_edit_list_title, activePickerTitle),
       path = targetPath,
       actions = actions,
+      programs = programs,
       initialSelected = activePickerPackages,
       onDismiss = {
         pickerTarget = null
         showSinglePicker = false
       },
-      onSave = { newSel ->
+      onSave = { newSel, removalsByPath ->
         pickerTarget = null
         showSinglePicker = false
         saving = true
-        selectedPackages = mergeSelectedPackagesAfterSave(editableEntries, targetPath, newSel).ifEmpty { newSel }
+        saveFailed = false
         val payload = if (newSel.isEmpty()) "" else newSel.sorted().joinToString("\n", postfix = "\n")
         val done: (Boolean) -> Unit = { ok ->
           saving = false
+          saveFailed = !ok
           if (ok) {
             selectedPackages = mergeSelectedPackagesAfterSave(editableEntries, targetPath, newSel).ifEmpty { newSel }
             onSaved()
           }
         }
-        actions.saveText(targetPath, payload, done)
+        if (removalsByPath.isEmpty()) {
+          actions.saveText(targetPath, payload, done)
+        } else {
+          actions.saveAppListResolvingConflicts(targetPath, payload, removalsByPath, done)
+        }
       },
     )
   }
@@ -1842,6 +1876,9 @@ private fun StudioAppsBottomSheet(
               saving = saving,
               onClick = { showSinglePicker = true },
             )
+          }
+          if (saveFailed) {
+            Text(stringResource(R.string.app_picker_save_failed), color = MaterialTheme.colorScheme.error)
           }
           if (editableEntries.size > 1) {
             Text(
@@ -1933,6 +1970,7 @@ private fun StudioEditAppsButton(
 private fun VpnAppsBottomSheet(
   vpn: ApiModels.VpnTraffic,
   programName: String,
+  programs: List<ApiModels.Program>,
   actions: ZdtdActions,
   onSaved: () -> Unit,
   onDismiss: () -> Unit,
@@ -1941,6 +1979,7 @@ private fun VpnAppsBottomSheet(
   val iconCache = remember { mutableMapOf<String, ImageBitmap?>() }
   var showPicker by remember { mutableStateOf(false) }
   var saving by remember { mutableStateOf(false) }
+  var saveFailed by remember(vpn.ownerProgram, vpn.profile, vpn.tun) { mutableStateOf(false) }
   var selectedPackages by remember(vpn.ownerProgram, vpn.profile, vpn.tun) { mutableStateOf(vpnPackages(vpn)) }
   val compact = rememberIsCompactWidth() || rememberIsShortHeight()
   val editablePath = remember(vpn.ownerProgram, vpn.profile) { deriveEditableVpnAppPath(vpn) }
@@ -1952,21 +1991,27 @@ private fun VpnAppsBottomSheet(
       title = stringResource(R.string.construction_studio_edit_list_title, programNodeTitle(programName, vpn.profile.takeIf { it.isNotBlank() })),
       path = targetPath,
       actions = actions,
+      programs = programs,
       initialSelected = selectedPackages,
       onDismiss = { showPicker = false },
-      onSave = { newSel ->
+      onSave = { newSel, removalsByPath ->
         showPicker = false
         saving = true
-        selectedPackages = newSel
+        saveFailed = false
         val payload = if (newSel.isEmpty()) "" else newSel.sorted().joinToString("\n", postfix = "\n")
         val done: (Boolean) -> Unit = { ok ->
           saving = false
+          saveFailed = !ok
           if (ok) {
             selectedPackages = newSel
             onSaved()
           }
         }
-        actions.saveText(targetPath, payload, done)
+        if (removalsByPath.isEmpty()) {
+          actions.saveText(targetPath, payload, done)
+        } else {
+          actions.saveAppListResolvingConflicts(targetPath, payload, removalsByPath, done)
+        }
       },
     )
   }
@@ -2000,6 +2045,9 @@ private fun VpnAppsBottomSheet(
               saving = saving,
               onClick = { showPicker = true },
             )
+          }
+          if (saveFailed) {
+            Text(stringResource(R.string.app_picker_save_failed), color = MaterialTheme.colorScheme.error)
           }
           if (!canEdit) {
             Text(

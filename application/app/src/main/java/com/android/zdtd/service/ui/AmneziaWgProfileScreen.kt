@@ -1,7 +1,5 @@
 package com.android.zdtd.service.ui
 
-import android.content.Context
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -50,11 +48,13 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -69,14 +69,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.android.zdtd.service.R
 import com.android.zdtd.service.ZdtdActions
-import com.android.zdtd.service.io.ExternalTextImport
+import com.android.zdtd.service.io.VpnConfigFile
+import com.android.zdtd.service.io.readVpnConfigDocument
 import com.android.zdtd.service.api.ApiModels
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -99,8 +100,17 @@ private val amneziaWgProfileNameRegex = Regex("^[A-Za-z0-9_-]{1,10}$")
 private val amneziaWgTunRegex = Regex("^[A-Za-z0-9_.-]{1,15}$")
 private const val AMNEZIAWG_AUTOSAVE_DELAY_MS = 1500L
 
-private suspend fun awaitUploadAmneziaWgConfig(actions: ZdtdActions, profile: String, filename: String, file: File): Boolean =
-  suspendCancellableCoroutine { cont -> actions.uploadAmneziaWgConfig(profile, filename, file, it@ { cont.resume(it) }) }
+private suspend inline fun <T> awaitAmneziaWgAction(crossinline block: (continuation: (T) -> Unit) -> Unit): T =
+  suspendCancellableCoroutine { cont -> block { cont.resume(it) } }
+
+private suspend fun awaitLoadJsonAmneziaWg(actions: ZdtdActions, path: String): JSONObject? =
+  awaitAmneziaWgAction { actions.loadJsonData(path, it) }
+
+private suspend fun awaitLoadTextAmneziaWg(actions: ZdtdActions, path: String): String? =
+  awaitAmneziaWgAction { actions.loadText(path, it) }
+
+private suspend fun awaitSaveTextAmneziaWg(actions: ZdtdActions, path: String, content: String): Boolean =
+  awaitAmneziaWgAction { actions.saveText(path, content, it) }
 
 private fun amneziaWgProfilePath(profile: String): String =
   "/api/programs/amneziawg/profiles/${URLEncoder.encode(profile, "UTF-8")}"
@@ -217,9 +227,6 @@ private fun amneziaWgConfigWarnings(config: String): List<String> {
   }
 }
 
-private fun readAmneziaWgTextFromUri(context: Context, uri: Uri): String? =
-  ExternalTextImport.readText(context, uri).getOrNull()
-
 private fun amneziaWgProfileIndex(name: String): Int {
   val n = name.trim()
   n.toIntOrNull()?.let { return it }
@@ -229,12 +236,92 @@ private fun amneziaWgProfileIndex(name: String): Int {
 
 
 @Composable
+private fun AmneziaWgSectionCard(
+  title: String,
+  desc: String? = null,
+  accent: Color = Color(0xFF22C55E),
+  icon: @Composable (() -> Unit)? = null,
+  trailing: @Composable (() -> Unit)? = null,
+  modifier: Modifier = Modifier,
+  content: @Composable (() -> Unit)? = null,
+) {
+  val compact = rememberIsCompactWidth()
+  val shape = RoundedCornerShape(if (compact) 20.dp else 24.dp)
+  Surface(
+    modifier = modifier.fillMaxWidth(),
+    shape = shape,
+    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.64f),
+    contentColor = MaterialTheme.colorScheme.onSurface,
+    border = BorderStroke(1.dp, accent.copy(alpha = 0.34f)),
+    tonalElevation = 0.dp,
+    shadowElevation = 0.dp,
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(
+          Brush.linearGradient(
+            listOf(
+              accent.copy(alpha = 0.13f),
+              MaterialTheme.colorScheme.surface.copy(alpha = 0.05f),
+              Color.Transparent,
+            )
+          ),
+          shape = shape,
+        )
+        .padding(if (compact) 12.dp else 14.dp),
+    ) {
+      Column(verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
+        ) {
+          if (icon != null) {
+            Surface(
+              modifier = Modifier.size(if (compact) 42.dp else 46.dp),
+              shape = CircleShape,
+              color = accent.copy(alpha = 0.16f),
+              contentColor = accent,
+              border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),
+            ) {
+              Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { icon() }
+            }
+          }
+          Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+              title,
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.93f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            if (desc != null) {
+              Text(
+                desc,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+          if (trailing != null) trailing()
+        }
+        if (content != null) content()
+      }
+    }
+  }
+}
+
+@Composable
 private fun AmneziaWgProfileEnabledCard(
   checked: Boolean,
   onCheckedChange: (Boolean) -> Unit,
 ) {
   val accent = if (checked) Color(0xFF22C55E) else Color(0xFFEF4444)
-  SectionCard(
+  AmneziaWgSectionCard(
     title = stringResource(R.string.enabled_card_profile_title),
     desc = stringResource(R.string.enabled_card_apply_hint),
     accent = accent,
@@ -299,7 +386,8 @@ fun AmneziaWgProgramScreen(
               val tun = nextFreeVpnTunName(usedTuns, prefix = "awg")
               val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "amneziawg", excludeProfile = created)
               val address = nextFreeVpnIpv4Cidr(usedIpv4)
-              val ok = actions.awaitSaveJson(
+              val ok = awaitSaveJsonVpnTunGuard(
+                actions,
                 "${vpnProfileApiPath("amneziawg", created)}/setting",
                 defaultAmneziaWgSettingJson(tun, address),
               )
@@ -407,19 +495,17 @@ fun AmneziaWgProfileScreen(
   val prof = program?.profiles?.firstOrNull { it.name == profile }
   val basePath = remember(profile) { amneziaWgProfilePath(profile) }
 
+  val configWrites = remember(profile) { VpnConfigWrites() }
+  val config by configWrites.state.collectAsState()
   var loading by remember(profile) { mutableStateOf(true) }
-  var uploading by remember(profile) { mutableStateOf(false) }
   var tunText by remember(profile) { mutableStateOf("awg1") }
   var addressText by remember(profile) { mutableStateOf("172.16.0.2/32") }
   var dnsText by remember(profile) { mutableStateOf("1.1.1.1 1.0.0.1") }
   var mtuText by remember(profile) { mutableStateOf("1280") }
   var endpointResolve by remember(profile) { mutableStateOf(false) }
   var stripFwmark by remember(profile) { mutableStateOf(false) }
-  var configText by remember(profile) { mutableStateOf("") }
   var syncedSetting by remember(profile) { mutableStateOf(AmneziaWgSettingUi()) }
-  var syncedConfig by remember(profile) { mutableStateOf("") }
   var settingInitialized by remember(profile) { mutableStateOf(false) }
-  var configInitialized by remember(profile) { mutableStateOf(false) }
   var appCount by remember(profile) { mutableStateOf(0) }
   var usedVpnTuns by remember(profile) { mutableStateOf(emptySet<String>()) }
   var usedVpnIpv4Cidrs by remember(profile) { mutableStateOf(emptyList<VpnIpv4Use>()) }
@@ -429,76 +515,63 @@ fun AmneziaWgProfileScreen(
     scope.launch { snackHost.showSnackbar(msg) }
   }
 
-  fun reload() {
+  suspend fun reload(fallbackConfig: String = ""): String {
     loading = true
     settingInitialized = false
-    configInitialized = false
-    scope.launch {
-      val usedTuns = loadUsedVpnTunNames(actions, programs, excludeProgramId = "amneziawg", excludeProfile = profile)
-      val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "amneziawg", excludeProfile = profile)
-      val rawSetting = actions.awaitLoadJson("$basePath/setting")
-      val loaded = parseAmneziaWgSetting(rawSetting)
-      val settingWithTun = if (isVpnTunNameUsed(loaded.tun, usedTuns)) loaded.copy(tun = nextFreeVpnTunName(usedTuns, prefix = "awg")) else loaded
-      val setting = if (vpnIpv4CidrsOverlapEachOther(settingWithTun.address) || vpnIpv4CidrsConflict(settingWithTun.address, usedIpv4)) {
-        settingWithTun.copy(address = listOf(nextFreeVpnIpv4Cidr(usedIpv4)))
-      } else {
-        settingWithTun
-      }
-      val loadedConfig = actions.awaitLoadText("$basePath/config").orEmpty()
-      val apps = parsePkgList(actions.awaitLoadText("$basePath/apps/user").orEmpty()).size
-
-      usedVpnTuns = usedTuns
-      usedVpnIpv4Cidrs = usedIpv4
-      syncedSetting = loaded
-      tunText = setting.tun
-      addressText = setting.address.joinToString(" ")
-      dnsText = setting.dns.joinToString(" ")
-      mtuText = setting.mtu.toString()
-      endpointResolve = setting.endpointResolve
-      stripFwmark = setting.stripFwmark
-      settingInitialized = true
-
-      syncedConfig = loadedConfig
-      configText = loadedConfig
-      configInitialized = true
-
-      appCount = apps
-      loading = false
+    val usedTuns = loadUsedVpnTunNames(actions, programs, excludeProgramId = "amneziawg", excludeProfile = profile)
+    val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "amneziawg", excludeProfile = profile)
+    val rawSetting = awaitLoadJsonAmneziaWg(actions, "$basePath/setting")
+    val loaded = parseAmneziaWgSetting(rawSetting)
+    val settingWithTun = if (isVpnTunNameUsed(loaded.tun, usedTuns)) loaded.copy(tun = nextFreeVpnTunName(usedTuns, prefix = "awg")) else loaded
+    val setting = if (vpnIpv4CidrsOverlapEachOther(settingWithTun.address) || vpnIpv4CidrsConflict(settingWithTun.address, usedIpv4)) {
+      settingWithTun.copy(address = listOf(nextFreeVpnIpv4Cidr(usedIpv4)))
+    } else {
+      settingWithTun
     }
+    val loadedConfig = awaitLoadTextAmneziaWg(actions, "$basePath/config") ?: fallbackConfig
+    val apps = parsePkgList(awaitLoadTextAmneziaWg(actions, "$basePath/apps/user").orEmpty()).size
+
+    usedVpnTuns = usedTuns
+    usedVpnIpv4Cidrs = usedIpv4
+    syncedSetting = loaded
+    tunText = setting.tun
+    addressText = setting.address.joinToString(" ")
+    dnsText = setting.dns.joinToString(" ")
+    mtuText = setting.mtu.toString()
+    endpointResolve = setting.endpointResolve
+    stripFwmark = setting.stripFwmark
+    settingInitialized = true
+    appCount = apps
+    loading = false
+    return loadedConfig
   }
 
-  LaunchedEffect(profile) { reload() }
+  LaunchedEffect(profile) { configWrites.load(reload()) }
 
   val fileLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
     onResult = { uri ->
-      if (uri == null) return@rememberLauncherForActivityResult
-      val localText = readAmneziaWgTextFromUri(context, uri)
-      val tmp = localText?.let {
-        ExternalTextImport.writeUtf8Temp(context, "amneziawg_config_", ".conf", it).getOrNull()
-      }
-      if (localText == null || tmp == null) {
-        showSnack(context.getString(R.string.common_upload_failed))
-        return@rememberLauncherForActivityResult
-      }
-      configText = localText
-      uploading = true
+      if (uri == null || configWrites.state.value.importing) return@rememberLauncherForActivityResult
       scope.launch {
-        val ok = try {
-          awaitUploadAmneziaWgConfig(actions, profile, "client.conf", tmp)
-        } finally {
-          runCatching { tmp.delete() }
-        }
-        uploading = false
-        if (ok) {
-          showSnack(context.getString(R.string.saved_apply_after_restart))
-          reload()
-        } else {
-          showSnack(context.getString(R.string.common_upload_failed))
+        // A pending picker result can arrive before the reopened profile finishes loading.
+        snapshotFlow { loading }.first { !it }
+        when (configWrites.importSelected(
+          read = { readVpnConfigDocument(context, uri) },
+          send = { text -> actions.uploadVpnConfigText(profile, VpnConfigFile.AMNEZIAWG, text) },
+          readBack = { reload(fallbackConfig = it) },
+        )) {
+          VpnConfigWriteResult.COMMITTED -> showSnack(context.getString(R.string.saved_apply_after_restart))
+          VpnConfigWriteResult.REJECTED -> showSnack(context.getString(R.string.common_upload_failed))
+          VpnConfigWriteResult.SKIPPED -> Unit
         }
       }
     },
   )
+  fun pickConfig() {
+    if (!loading && !configWrites.state.value.importing) {
+      fileLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*"))
+    }
+  }
 
   val addressParsed = remember(addressText) { parseAmneziaWgAddressInput(addressText) }
   val addressSelfOverlap = remember(addressParsed) { addressParsed?.let { vpnIpv4CidrsOverlapEachOther(it) } == true }
@@ -508,9 +581,9 @@ fun AmneziaWgProfileScreen(
   val mtuParsed = remember(mtuText) { mtuText.toIntOrNull()?.takeIf { it in 576..9000 } }
   val tunNameConflict = remember(tunText, usedVpnTuns) { isVpnTunNameUsed(tunText, usedVpnTuns) }
   val tunValid = remember(tunText, tunNameConflict) { isValidAmneziaWgTun(tunText) && !tunNameConflict }
-  val configBlank = configText.trim().isBlank()
-  val configWarnings = remember(configText) { if (configBlank) emptyList() else amneziaWgConfigWarnings(configText) }
-  val configLineCount = remember(configText) { configText.lines().count { it.isNotBlank() } }
+  val configBlank = config.text.isBlank()
+  val configWarnings = remember(config.text) { if (configBlank) emptyList() else amneziaWgConfigWarnings(config.text) }
+  val configLineCount = remember(config.text) { config.text.lines().count { it.isNotBlank() } }
 
   LaunchedEffect(tunText, addressText, dnsText, mtuText, endpointResolve, stripFwmark, settingInitialized) {
     if (!settingInitialized || loading) return@LaunchedEffect
@@ -529,7 +602,7 @@ fun AmneziaWgProfileScreen(
       stripFwmark = stripFwmark,
     )
     if (current == syncedSetting) return@LaunchedEffect
-    val ok = actions.awaitSaveJson("$basePath/setting", buildAmneziaWgSettingJson(current))
+    val ok = awaitSaveJsonVpnTunGuard(actions, "$basePath/setting", buildAmneziaWgSettingJson(current))
     if (ok) {
       syncedSetting = current
     } else {
@@ -537,29 +610,27 @@ fun AmneziaWgProfileScreen(
     }
   }
 
-  LaunchedEffect(configText, configInitialized) {
-    if (!configInitialized || loading || uploading) return@LaunchedEffect
+  LaunchedEffect(config.pendingText, loading, config.importing) {
+    if (loading || config.importing) return@LaunchedEffect
+    val expected = config.pendingText ?: return@LaunchedEffect
     delay(AMNEZIAWG_AUTOSAVE_DELAY_MS)
-    if (configText == syncedConfig) return@LaunchedEffect
-    if (configText.trim().isBlank()) return@LaunchedEffect
-    val ok = actions.awaitSaveText("$basePath/config", configText)
-    if (ok) {
-      syncedConfig = configText
-    } else {
-      showSnack(context.getString(R.string.save_failed))
+    // Only the debounce is cancelled by typing; an issued PUT must drain before import.
+    scope.launch {
+      val result = configWrites.save(expected) { awaitSaveTextAmneziaWg(actions, "$basePath/config", it) }
+      if (result == VpnConfigWriteResult.REJECTED) showSnack(context.getString(R.string.save_failed))
     }
   }
 
   if (showConfigEditor) {
     AmneziaWgConfigEditorDialog(
       profile = profile,
-      text = configText,
+      text = config.text,
       loading = loading,
-      saving = uploading,
+      importing = config.importing,
       warnings = configWarnings,
       isEmpty = configBlank,
-      onTextChange = { configText = it },
-      onUpload = { fileLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
+      onTextChange = configWrites::edit,
+      onUpload = ::pickConfig,
       onDismiss = { showConfigEditor = false },
     )
   }
@@ -601,7 +672,7 @@ fun AmneziaWgProfileScreen(
       }
     }
 
-    SectionCard(
+    AmneziaWgSectionCard(
       title = stringResource(R.string.amneziawg_settings_title),
       desc = stringResource(R.string.amneziawg_autosave_hint),
       accent = Color(0xFF22C55E),
@@ -710,9 +781,10 @@ fun AmneziaWgProfileScreen(
       hasConfig = !configBlank,
       lineCount = configLineCount,
       warnings = configWarnings,
-      saving = uploading,
+      uploadEnabled = !loading && !config.importing,
+      importing = config.importing,
       onEdit = { showConfigEditor = true },
-      onUpload = { fileLauncher.launch(arrayOf("text/plain", "application/octet-stream", "*/*")) },
+      onUpload = ::pickConfig,
     )
 
     AppListPickerCard(
@@ -721,6 +793,8 @@ fun AmneziaWgProfileScreen(
       path = "$basePath/apps/user",
       actions = actions,
       snackHost = snackHost,
+      programs = programs,
+      saveFailedMessage = stringResource(R.string.amneziawg_app_conflict_error),
       onSavedSelection = { appCount = it.size },
     )
 
@@ -748,18 +822,19 @@ private fun AmneziaWgConfigSummaryCard(
   hasConfig: Boolean,
   lineCount: Int,
   warnings: List<String>,
-  saving: Boolean,
+  uploadEnabled: Boolean,
+  importing: Boolean,
   onEdit: () -> Unit,
   onUpload: () -> Unit,
 ) {
-  SectionCard(
+  AmneziaWgSectionCard(
     title = stringResource(R.string.amneziawg_config_title),
     desc = stringResource(R.string.amneziawg_config_summary_desc),
     accent = Color(0xFF38BDF8),
     icon = { Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(22.dp)) },
     trailing = {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilledTonalButton(enabled = !saving, onClick = onUpload) {
+        FilledTonalButton(enabled = uploadEnabled, onClick = onUpload) {
           Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(6.dp))
           Text(stringResource(R.string.common_upload_cd))
@@ -773,6 +848,7 @@ private fun AmneziaWgConfigSummaryCard(
     },
   ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+      if (importing) StableLinearProgressIndicator(visible = true)
       Text(
         if (hasConfig) stringResource(R.string.amneziawg_config_summary_present_fmt, lineCount) else stringResource(R.string.amneziawg_config_missing_warning),
         style = MaterialTheme.typography.bodySmall,
@@ -795,7 +871,7 @@ private fun AmneziaWgConfigEditorDialog(
   profile: String,
   text: String,
   loading: Boolean,
-  saving: Boolean,
+  importing: Boolean,
   warnings: List<String>,
   isEmpty: Boolean,
   onTextChange: (String) -> Unit,
@@ -869,7 +945,7 @@ private fun AmneziaWgConfigEditorDialog(
                 ) {
                   OutlinedButton(
                     onClick = onUpload,
-                    enabled = !saving,
+                    enabled = !loading && !importing,
                     modifier = Modifier.weight(1f),
                   ) {
                     Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -898,7 +974,7 @@ private fun AmneziaWgConfigEditorDialog(
                 )
               }
               Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onUpload, enabled = !saving) {
+                OutlinedButton(onClick = onUpload, enabled = !loading && !importing) {
                   Icon(Icons.Default.CloudUpload, contentDescription = null)
                   Spacer(Modifier.width(6.dp))
                   Text(stringResource(R.string.common_upload_cd))
@@ -912,7 +988,7 @@ private fun AmneziaWgConfigEditorDialog(
             }
           }
 
-          StableLinearProgressIndicator(visible = loading)
+          StableLinearProgressIndicator(visible = loading || importing)
 
           Text(
             stringResource(R.string.amneziawg_config_desc),
@@ -932,6 +1008,7 @@ private fun AmneziaWgConfigEditorDialog(
               .fillMaxWidth()
               .weight(1f, fill = true),
             enabled = !loading,
+            readOnly = importing,
             label = { Text("client.conf") },
             singleLine = false,
             minLines = if (shortHeight) 10 else 14,

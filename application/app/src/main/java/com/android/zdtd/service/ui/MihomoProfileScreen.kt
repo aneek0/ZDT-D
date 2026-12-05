@@ -71,19 +71,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.android.zdtd.service.R
 import com.android.zdtd.service.LocalWebPanelActivity
 import com.android.zdtd.service.ZdtdActions
 import com.android.zdtd.service.api.ApiModels
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.Locale
+import kotlin.coroutines.resume
+import kotlin.reflect.KProperty
 
 private data class MihomoProfileInfo(
   val name: String,
@@ -103,8 +108,7 @@ private data class MihomoPendingChange(
   val title: String,
   val message: String,
   val detail: String,
-  val yaml: String,
-  val addProxyToDefaultGroup: String? = null,
+  val edit: MihomoYamlEdit,
 )
 
 
@@ -114,6 +118,18 @@ private val mihomoForbiddenTunNames = setOf("wlan0", "rmnet_data0", "eth0", "lo"
 private val mihomoLogLevels = listOf("debug", "info", "warn", "error", "silent")
 private val mihomoTun2SocksLogLevels = listOf("debug", "info", "warn", "error", "silent")
 private const val MIHOMO_AUTOSAVE_DELAY_MS = 1500L
+
+private suspend fun awaitLoadJsonMihomo(actions: ZdtdActions, path: String): JSONObject? =
+  suspendCancellableCoroutine { cont -> actions.loadJsonData(path) { cont.resume(it) } }
+
+private suspend fun awaitLoadTextMihomo(actions: ZdtdActions, path: String): String? =
+  suspendCancellableCoroutine { cont -> actions.loadText(path) { cont.resume(it) } }
+
+private suspend fun awaitSaveJsonMihomo(actions: ZdtdActions, path: String, obj: JSONObject): Boolean =
+  suspendCancellableCoroutine { cont -> actions.saveJsonData(path, obj) { cont.resume(it) } }
+
+private suspend fun awaitSaveTextMihomo(actions: ZdtdActions, path: String, content: String): Boolean =
+  suspendCancellableCoroutine { cont -> actions.saveText(path, content) { cont.resume(it) } }
 
 private fun mihomoProfilePath(profile: String): String =
   "/api/programs/mihomo/profiles/${URLEncoder.encode(profile, "UTF-8")}" 
@@ -170,7 +186,7 @@ private suspend fun loadUsedMihomoMixedPorts(
   val used = linkedSetOf<Int>()
   for (profile in program.profiles) {
     if (profile.name == excludeProfile) continue
-    val raw = actions.awaitLoadJson("${vpnProfileApiPath("mihomo", profile.name)}/setting")
+    val raw = awaitLoadJsonMihomo(actions, "${vpnProfileApiPath("mihomo", profile.name)}/setting")
     val port = parseMihomoSetting(raw).mixedPort
     if (port in 1..65535) used += port
   }
@@ -207,7 +223,7 @@ private suspend fun loadUsedMihomoControllerPorts(
   val used = linkedSetOf<Int>()
   for (profile in program.profiles) {
     if (profile.name == excludeProfile) continue
-    val raw = actions.awaitLoadText("${vpnProfileApiPath("mihomo", profile.name)}/config").orEmpty()
+    val raw = awaitLoadTextMihomo(actions, "${vpnProfileApiPath("mihomo", profile.name)}/config").orEmpty()
     val port = extractMihomoControllerPort(raw)
     if (port != null) used += port
   }
@@ -412,23 +428,6 @@ rules:
 """.trimIndent() + "\n"
 }
 
-private fun extractTopLevelYamlSection(yaml: String, section: String): String {
-  val lines = yaml.replace("\r\n", "\n").split("\n")
-  val start = lines.indexOfFirst { it.trim() == "$section:" || it.trim().startsWith("$section: ") }
-  if (start < 0) return "$section:\n"
-  var end = lines.size
-  for (i in start + 1 until lines.size) {
-    val line = lines[i]
-    if (line.isBlank() || line.startsWith(" ") || line.startsWith("\t") || line.trimStart().startsWith("#")) continue
-    if (Regex("^[A-Za-z0-9_-]+:").containsMatchIn(line)) {
-      end = i
-      break
-    }
-  }
-  return lines.subList(start, end).joinToString("\n").trimEnd() + "\n"
-}
-
-
 private val mihomoManagedTopLevelKeys = listOf(
   "tun",
   "iptables",
@@ -573,36 +572,6 @@ private fun sanitizeMihomoUserConfigYaml(yaml: String): String {
   val withoutRuntimeBlock = removeMihomoRuntimeManagedBlock(yaml)
   val withoutDuplicate = removeDuplicateMihomoTopLevelEntries(withoutRuntimeBlock)
   return normalizeMihomoYamlText(removeEmptyMihomoProviderSections(withoutDuplicate))
-}
-
-private fun replaceTopLevelYamlSection(yaml: String, section: String, newSection: String): String {
-  val normalizedYaml = yaml.replace("\r\n", "\n")
-  val cleanedSection = newSection.trimEnd()
-  val lines = normalizedYaml.split("\n")
-  val start = lines.indexOfFirst { it.trim() == "$section:" || it.trim().startsWith("$section: ") }
-  if (start < 0) {
-    if (cleanedSection.isBlank()) return normalizedYaml.trimEnd() + "\n"
-    return normalizedYaml.trimEnd() + "\n\n" + cleanedSection + "\n"
-  }
-  var end = lines.size
-  for (i in start + 1 until lines.size) {
-    val line = lines[i]
-    if (line.isBlank() || line.startsWith(" ") || line.startsWith("\t") || line.trimStart().startsWith("#")) continue
-    if (Regex("^[A-Za-z0-9_-]+:").containsMatchIn(line)) {
-      end = i
-      break
-    }
-  }
-  val before = lines.subList(0, start).joinToString("\n").trimEnd()
-  val after = lines.subList(end, lines.size).joinToString("\n").trimStart('\n')
-  return buildString {
-    if (before.isNotBlank()) append(before).append("\n\n")
-    if (cleanedSection.isNotBlank()) append(cleanedSection).append("\n")
-    if (after.isNotBlank()) {
-      if (isNotEmpty() && !endsWith("\n\n")) append("\n")
-      append(after.trimEnd()).append("\n")
-    }
-  }.ifBlank { "\n" }
 }
 
 private fun appendToYamlSection(sectionText: String, snippet: String): String {
@@ -767,136 +736,6 @@ private fun replaceTopLevelScalars(yaml: String, replacements: Map<String, Strin
     .trimEnd()
   val head = replacements.entries.joinToString("\n") { (key, value) -> "$key: $value" }
   return head.trimEnd() + "\n\n" + cleaned.trimStart('\n') + "\n"
-}
-
-/**
- * Validates mihomo YAML config and returns a list of human-readable error messages.
- * Returns empty list if config looks valid.
- */
-private fun validateMihomoYaml(yaml: String): List<String> {
-  if (yaml.isBlank()) return listOf("config is empty")
-  val errors = mutableListOf<String>()
-  val lines = yaml.replace("\r\n", "\n").split("\n")
-
-  // Check for tabs (YAML forbids tabs for indentation)
-  val tabLine = lines.indexOfFirst { line -> line.isNotEmpty() && line[0] == '\t' }
-  if (tabLine >= 0) errors += "line ${tabLine + 1}: tabs are not allowed for indentation, use spaces"
-
-  // Track top-level keys and their line numbers
-  val topLevelKeys = mutableMapOf<String, Int>()
-  val sectionPattern = Regex("^[A-Za-z0-9_-]+:")
-  for ((idx, line) in lines.withIndex()) {
-    if (line.isBlank() || line.trimStart().startsWith("#")) continue
-    val m = sectionPattern.matchAt(line, 0) ?: continue
-    // Must be at column 0 (top-level)
-    if (line[0] == ' ' || line[0] == '\t') continue
-    val key = m.value.removeSuffix(":")
-    if (key in topLevelKeys) {
-      errors += "line ${idx + 1}: duplicate top-level key '$key' (first at line ${topLevelKeys[key]})"
-    } else {
-      topLevelKeys[key] = idx + 1
-    }
-  }
-
-  // Check required top-level sections
-  if ("proxies" !in topLevelKeys && "proxy-providers" !in topLevelKeys) {
-    errors += "missing 'proxies' or 'proxy-providers' section (need at least one proxy source)"
-  }
-  if ("proxy-groups" !in topLevelKeys) {
-    errors += "missing 'proxy-groups' section"
-  }
-  if ("rules" !in topLevelKeys) {
-    errors += "missing 'rules' section"
-  }
-
-  // Validate each proxy block
-  val proxySection = extractTopLevelYamlSection(yaml, "proxies")
-  val proxyBlocks = parseYamlListBlocks(proxySection)
-  for (block in proxyBlocks) {
-    val proxyName = block.name.ifBlank { "?" }
-    if (block.type == "unknown") {
-      errors += "proxy '$proxyName': missing or invalid 'type' field"
-    }
-    // Check server/port for types that need them
-    val needsServer = block.type in setOf(
-      "ss", "ssr", "vmess", "vless", "trojan", "socks5", "http", "snell", "wireguard", "hysteria", "hysteria2", "tuic"
-    )
-    if (needsServer) {
-      val server = Regex("(?m)^\\s*server:\\s*[\"']?([^\"'\\n]+)[\"']?\\s*$")
-        .find(block.raw)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-      if (server.isBlank()) errors += "proxy '$proxyName': missing 'server' field"
-      val portStr = Regex("(?m)^\\s*port:\\s*(\\d+)").find(block.raw)?.groupValues?.getOrNull(1)
-      if (portStr != null) {
-        val port = portStr.toIntOrNull()
-        if (port == null || port !in 1..65535) {
-          errors += "proxy '$proxyName': invalid port '$portStr'"
-        }
-      }
-    }
-  }
-
-  // Validate proxy-groups blocks
-  val groupsSection = extractTopLevelYamlSection(yaml, "proxy-groups")
-  val groupBlocks = parseYamlListBlocks(groupsSection)
-  for (block in groupBlocks) {
-    val groupName = block.name.ifBlank { "?" }
-    val groupType = Regex("(?m)^\\s*type:\\s*([^\\s#]+)").find(block.raw)
-      ?.groupValues?.getOrNull(1)?.trim()?.lowercase().orEmpty()
-    if (groupType.isBlank()) {
-      errors += "proxy-group '$groupName': missing 'type' field"
-    } else {
-      val validTypes = setOf("select", "url-test", "fallback", "load-balance", "relay", "ssid")
-      if (groupType !in validTypes) {
-        errors += "proxy-group '$groupName': unknown type '$groupType'"
-      }
-    }
-  }
-
-  // Validate rules
-  val rulesSection = extractTopLevelYamlSection(yaml, "rules")
-  if (rulesSection.isNotBlank() && rulesSection.trim() != "rules:") {
-    val ruleLines = rulesSection.lines().drop(1).map { it.trim() }.filter { it.isNotBlank() && !it.startsWith("#") }
-    val validRulePrefixes = setOf(
-      "DOMAIN-SUFFIX", "DOMAIN-KEYWORD", "DOMAIN", "IP-CIDR", "IP-CIDR6",
-      "GEOIP", "IP-ASN", "SRC-IP-CIDR", "SRC-PORT", "DST-PORT",
-      "PROCESS-NAME", "PROCESS-PATH", "NETWORK", "UID", "DSCP",
-      "SUB-RULE", "AND", "OR", "NOT", "MATCH", "RULE-SET"
-    )
-    for ((i, rule) in ruleLines.withIndex()) {
-      if (rule.isBlank()) continue
-      // Remove inline comments
-      val ruleClean = rule.substringBefore('#').trim()
-      if (ruleClean.isBlank()) continue
-      val prefix = ruleClean.removePrefix("- ").substringBefore(',').trim().uppercase()
-      if (prefix !in validRulePrefixes) {
-        errors += "rule line ${i + 1}: unknown rule type '$prefix' in '$ruleClean'"
-      }
-    }
-  }
-
-  // Check external-controller port format
-  val externalController = extractTopLevelScalar(yaml, "external-controller")
-  if (externalController.isNotBlank()) {
-    val port = parseMihomoControllerPort(externalController)
-    if (port == null) {
-      errors += "external-controller: cannot parse port from '$externalController'"
-    } else if (port !in 1..65535) {
-      errors += "external-controller: port $port out of range (1-65535)"
-    }
-  }
-
-  // Check mixed-port / port / socks-port
-  for (portKey in listOf("mixed-port", "port", "socks-port")) {
-    val portStr = extractTopLevelScalar(yaml, portKey)
-    if (portStr.isNotBlank()) {
-      val port = portStr.trim().toIntOrNull()
-      if (port == null || port !in 1..65535) {
-        errors += "$portKey: invalid value '$portStr'"
-      }
-    }
-  }
-
-  return errors
 }
 
 private fun parseYamlListBlocks(sectionText: String): List<MihomoYamlListBlock> {
@@ -2214,6 +2053,90 @@ private fun mihomoRuleProviderTemplate(name: String, type: String): String = whe
 """.trimEnd()
 }
 
+private fun mihomoProxyTemplate(type: String): String = when (type) {
+  "direct" -> """
+  # DIRECT — прямое подключение без прокси
+  - name: "DIRECT-OUT"
+    type: direct
+    udp: true
+    ip-version: ipv4
+""".trimEnd()
+  "socks5" -> """
+  # SOCKS5 — обычный SOCKS5 proxy
+  - name: "SOCKS5-PROXY"
+    type: socks5
+    server: socks.example.com
+    port: 1080
+    username: "user"
+    password: "pass"
+    udp: true
+""".trimEnd()
+  "http" -> """
+  # HTTP — обычный HTTP/HTTPS proxy
+  - name: "HTTP-PROXY"
+    type: http
+    server: proxy.example.com
+    port: 8080
+    username: "user"
+    password: "pass"
+""".trimEnd()
+  "vless" -> """
+  # VLESS Reality Vision
+  - name: "VLESS-REALITY-VISION"
+    type: vless
+    server: reality.example.com
+    port: 443
+    uuid: "00000000-0000-0000-0000-000000000000"
+    udp: true
+    tls: true
+    flow: xtls-rprx-vision
+    servername: www.microsoft.com
+    client-fingerprint: chrome
+    reality-opts:
+      public-key: "PUBLIC_KEY"
+      short-id: "SHORT_ID"
+    packet-encoding: xudp
+    network: tcp
+""".trimEnd()
+  "hysteria2" -> """
+  # Hysteria2
+  - name: "HYSTERIA2"
+    type: hysteria2
+    server: hy2.example.com
+    port: 443
+    password: "password"
+    up: "30 Mbps"
+    down: "200 Mbps"
+    sni: hy2.example.com
+    alpn:
+      - h3
+    skip-cert-verify: false
+""".trimEnd()
+  "tuic" -> """
+  # TUIC v5
+  - name: "TUIC-V5"
+    type: tuic
+    server: tuic.example.com
+    port: 10443
+    uuid: "00000000-0000-0000-0000-000000000001"
+    password: "password"
+    udp-relay-mode: native
+    congestion-controller: bbr
+    sni: tuic.example.com
+    alpn:
+      - h3
+    reduce-rtt: true
+    request-timeout: 8000
+    skip-cert-verify: false
+""".trimEnd()
+  else -> """
+  - name: "NEW-PROXY"
+    type: $type
+    server: example.com
+    port: 443
+""".trimEnd()
+}
+
 @Composable
 fun MihomoProgramScreen(
   programs: List<ApiModels.Program>,
@@ -2258,11 +2181,13 @@ fun MihomoProgramScreen(
               val usedControllerPorts = loadUsedMihomoControllerPorts(actions, programs, excludeProfile = created)
               val controllerPort = nextFreeMihomoControllerPort(usedControllerPorts)
               val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "mihomo", excludeProfile = created)
-              val settingOk = actions.awaitSaveJson(
+              val settingOk = awaitSaveJsonVpnTunGuard(
+                actions,
                 "${vpnProfileApiPath("mihomo", created)}/setting",
                 defaultMihomoSettingJson(tun, port),
               )
-              val configOk = actions.awaitSaveText(
+              val configOk = awaitSaveTextMihomo(
+                actions,
                 "${vpnProfileApiPath("mihomo", created)}/config",
                 rewriteMihomoExplicitIpv4Conflicts(mihomoSampleConfig(created, controllerPort), usedIpv4),
               )
@@ -2373,19 +2298,25 @@ fun MihomoProfileScreen(
   val program = programs.firstOrNull { it.id == "mihomo" }
   val prof = program?.profiles?.firstOrNull { it.name == profile }
   val basePath = remember(profile) { mihomoProfilePath(profile) }
+  val configPath = "$basePath/config"
+  val yamlSessions = viewModel<MihomoYamlEditorViewModel>().sessions
 
   var selectedTab by rememberSaveable(profile) { mutableIntStateOf(0) }
-  var loading by remember(profile) { mutableStateOf(true) }
+  var loading by remember(profile, actions) { mutableStateOf(true) }
   var tunText by remember(profile) { mutableStateOf("tun20") }
   var mixedPortText by remember(profile) { mutableStateOf("17890") }
   var logLevel by remember(profile) { mutableStateOf("info") }
   var tun2socksLogLevel by remember(profile) { mutableStateOf("info") }
   var syncedSetting by remember(profile) { mutableStateOf(MihomoSettingUi()) }
   var settingInitialized by remember(profile) { mutableStateOf(false) }
-  var yamlText by remember(profile) { mutableStateOf("") }
-  var lastSavedYamlText by remember(profile) { mutableStateOf("") }
-  var yamlLoading by remember(profile) { mutableStateOf(true) }
-  var yamlSaving by remember(profile) { mutableStateOf(false) }
+  var yamlDraft by remember(profile, actions) { mutableStateOf(MihomoYamlDraft()) }
+  val displayedYamlDraft = yamlDraft
+  val yamlText = displayedYamlDraft.text
+  var yamlWriter by remember(profile, actions) { mutableStateOf<MihomoYamlWrites?>(null) }
+  var yamlLoadFailed by remember(profile, actions) { mutableStateOf(false) }
+  var yamlLoadAttempt by remember(profile, actions) { mutableIntStateOf(0) }
+  val yamlLoading = yamlWriter == null && !yamlLoadFailed
+  var yamlSaving by remember(profile, actions) { mutableStateOf(false) }
   var selectedApps by remember(profile) { mutableStateOf(emptySet<String>()) }
   var appCount by remember(profile) { mutableStateOf(0) }
   var usedVpnTuns by remember(profile) { mutableStateOf(emptySet<String>()) }
@@ -2401,43 +2332,62 @@ fun MihomoProfileScreen(
     scope.launch { snackHost.showSnackbar(msg) }
   }
 
-  fun reload() {
-    loading = true
-    yamlLoading = true
-    settingInitialized = false
-    scope.launch {
-      val usedTuns = loadUsedVpnTunNames(actions, programs, excludeProgramId = "mihomo", excludeProfile = profile)
-      val loaded = parseMihomoSetting(actions.awaitLoadJson("$basePath/setting"))
-      val setting = if (isVpnTunNameUsed(loaded.tun, usedTuns)) loaded.copy(tun = nextFreeVpnTunName(usedTuns, startAt = 20)) else loaded
-      val ports = loadUsedMihomoMixedPorts(actions, programs, excludeProfile = profile)
-      val controllerPorts = loadUsedMihomoControllerPorts(actions, programs, excludeProfile = profile)
-      val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "mihomo", excludeProfile = profile)
-      val apps = parsePkgList(actions.awaitLoadText("$basePath/apps/user").orEmpty())
-      val cfg = actions.awaitLoadText("$basePath/config").orEmpty().ifBlank {
-        rewriteMihomoExplicitIpv4Conflicts(mihomoSampleConfig(profile, nextFreeMihomoControllerPort(controllerPorts)), usedIpv4)
-      }
+  LaunchedEffect(profile, actions) {
+    val usedTuns = loadUsedVpnTunNames(actions, programs, excludeProgramId = "mihomo", excludeProfile = profile)
+    val loaded = parseMihomoSetting(awaitLoadJsonMihomo(actions, "$basePath/setting"))
+    val setting = if (isVpnTunNameUsed(loaded.tun, usedTuns)) loaded.copy(tun = nextFreeVpnTunName(usedTuns, startAt = 20)) else loaded
+    val ports = loadUsedMihomoMixedPorts(actions, programs, excludeProfile = profile)
+    val controllerPorts = loadUsedMihomoControllerPorts(actions, programs, excludeProfile = profile)
+    val usedIpv4 = loadUsedVpnIpv4Cidrs(actions, programs, excludeProgramId = "mihomo", excludeProfile = profile)
+    val apps = parsePkgList(awaitLoadTextMihomo(actions, "$basePath/apps/user").orEmpty())
 
-      usedVpnTuns = usedTuns
-      usedMihomoPorts = ports
-      usedMihomoControllerPorts = controllerPorts
-      usedVpnIpv4Cidrs = usedIpv4
-      syncedSetting = loaded
-      tunText = setting.tun
-      mixedPortText = setting.mixedPort.toString()
-      logLevel = setting.logLevel
-      tun2socksLogLevel = setting.tun2socksLogLevel
-      selectedSubscriptionIds = setting.subscriptions.toSet()
-      settingInitialized = true
-      selectedApps = apps
-      appCount = apps.size
-      yamlText = cfg
-      lastSavedYamlText = cfg
-      loading = false
-      yamlLoading = false
-    }
+    usedVpnTuns = usedTuns
+    usedMihomoPorts = ports
+    usedMihomoControllerPorts = controllerPorts
+    usedVpnIpv4Cidrs = usedIpv4
+    syncedSetting = loaded
+    tunText = setting.tun
+    mixedPortText = setting.mixedPort.toString()
+    logLevel = setting.logLevel
+    tun2socksLogLevel = setting.tun2socksLogLevel
+    selectedSubscriptionIds = setting.subscriptions.toSet()
+    settingInitialized = true
+    selectedApps = apps
+    appCount = apps.size
+    loading = false
   }
 
-  LaunchedEffect(profile) { reload() }
+  LaunchedEffect(configPath, actions, loading, yamlLoadAttempt) {
+    if (loading) return@LaunchedEffect
+    val release = yamlSessions.acquire(configPath)
+    var writer: MihomoYamlWrites? = null
+    try {
+      // The JSON endpoint can distinguish a successful empty config from a failed read.
+      val response = awaitLoadJsonMihomo(actions, configPath)
+      val contents = response?.takeIf { it.optBoolean("ok", true) }?.opt("content") as? String
+      if (contents == null) {
+        yamlLoadFailed = true
+        return@LaunchedEffect
+      }
+      val usedIpv4 = usedVpnIpv4Cidrs
+      val cfg = contents.ifBlank {
+        val template = mihomoSampleConfig(profile, nextFreeMihomoControllerPort(usedMihomoControllerPorts))
+        rewriteMihomoExplicitIpv4Conflicts(template, usedIpv4)
+      }
+      yamlDraft = MihomoYamlDraft(text = cfg)
+      writer = MihomoYamlWrites(
+        initialText = cfg,
+        normalize = { text -> sanitizeMihomoUserConfigYaml(rewriteMihomoExplicitIpv4Conflicts(text, usedIpv4)) },
+        write = { text, done -> actions.saveText(configPath, text, done) },
+        onBusy = { yamlSaving = it },
+        release = release,
+      )
+      yamlWriter = writer
+      awaitCancellation()
+    } finally {
+      writer?.close() ?: release()
+    }
+  }
 
   val tunNameConflict = remember(tunText, usedVpnTuns) { isVpnTunNameUsed(tunText, usedVpnTuns) }
   val tunValid = remember(tunText, tunNameConflict) { isValidMihomoTun(tunText) && !tunNameConflict }
@@ -2467,7 +2417,7 @@ fun MihomoProfileScreen(
       subscriptions = selectedSubscriptionIds.toList().sorted(),
     )
     if (current == syncedSetting) return@LaunchedEffect
-    val ok = actions.awaitSaveJson("$basePath/setting", buildMihomoSettingJson(current))
+    val ok = awaitSaveJsonMihomo(actions, "$basePath/setting", buildMihomoSettingJson(current))
     if (ok) {
       syncedSetting = current
     } else {
@@ -2485,42 +2435,37 @@ fun MihomoProfileScreen(
     if (pendingChanges.isEmpty()) pendingExpanded = false
   }
 
-  fun savePendingChange(change: MihomoPendingChange, notify: Boolean = true) {
-    val sourceYaml = change.addProxyToDefaultGroup?.let { proxyName ->
-      addMihomoProxyToDefaultGroup(yamlText, proxyName)
-    } ?: change.yaml
-    val normalizedText = sanitizeMihomoUserConfigYaml(rewriteMihomoExplicitIpv4Conflicts(sourceYaml, usedVpnIpv4Cidrs))
-    yamlSaving = true
-    actions.saveText("$basePath/config", normalizedText) { ok ->
-      yamlSaving = false
-      if (ok) {
-        yamlText = normalizedText
-        lastSavedYamlText = normalizedText
-        removePendingChange(change.id)
-        if (notify) showSnack(context.getString(R.string.saved_apply_after_restart))
-      } else {
-        showSnack(context.getString(R.string.save_failed))
+  fun writeYamlConfig(
+    edits: List<MihomoYamlEdit>,
+    submittedRevision: Long,
+    afterSuccess: (() -> Unit)? = null,
+    onResult: (MihomoYamlWriteResult.Attempt) -> Unit,
+  ) {
+    val writer = yamlWriter ?: return
+    writer.enqueue(edits, afterSuccess) { result ->
+      when (result) {
+        MihomoYamlWriteResult.Conflict -> showSnack(context.getString(R.string.mihomo_yaml_save_conflict))
+        is MihomoYamlWriteResult.Attempt -> {
+          if (result.ok) {
+            yamlDraft = if (edits.any { it is MihomoYamlEdit.Document }) {
+              yamlDraft.afterSave(submittedRevision, result.yaml, true)
+            } else {
+              val sections = edits.filterIsInstance<MihomoYamlEdit.Sections>().flatMap { it.keys }.toSet()
+              yamlDraft.afterSectionSave(result.yaml, sections)
+            }
+          }
+          onResult(result)
+        }
       }
     }
   }
 
-  fun saveAllPendingChanges() {
-    if (pendingChanges.isEmpty()) return
-    var mergedYaml = yamlText
-    pendingChanges.forEach { change ->
-      mergedYaml = change.addProxyToDefaultGroup?.let { proxyName ->
-        addMihomoProxyToDefaultGroup(mergedYaml, proxyName)
-      } ?: change.yaml
-    }
-    val normalizedText = sanitizeMihomoUserConfigYaml(rewriteMihomoExplicitIpv4Conflicts(mergedYaml, usedVpnIpv4Cidrs))
-    yamlSaving = true
-    actions.saveText("$basePath/config", normalizedText) { ok ->
-      yamlSaving = false
-      if (ok) {
-        yamlText = normalizedText
-        lastSavedYamlText = normalizedText
-        pendingChanges = emptyList()
-        pendingExpanded = false
+  fun applyPendingChanges(changes: List<MihomoPendingChange>) {
+    if (changes.isEmpty() || yamlSaving) return
+    writeYamlConfig(changes.map { it.edit }, yamlDraft.revision) { result ->
+      if (result.ok) {
+        pendingChanges = pendingChanges.filterNot { current -> changes.any { it === current } }
+        if (pendingChanges.isEmpty()) pendingExpanded = false
         showSnack(context.getString(R.string.saved_apply_after_restart))
       } else {
         showSnack(context.getString(R.string.save_failed))
@@ -2528,49 +2473,29 @@ fun MihomoProfileScreen(
     }
   }
 
-  fun saveYaml(
-    newText: String = yamlText,
+  fun saveYamlEdit(
+    edit: MihomoYamlEdit,
     notify: Boolean = true,
     afterSuccess: (() -> Unit)? = null,
     failureDetail: String? = null,
-    skipValidation: Boolean = false,
   ) {
-    val normalizedText = sanitizeMihomoUserConfigYaml(rewriteMihomoExplicitIpv4Conflicts(newText, usedVpnIpv4Cidrs))
-    if (!skipValidation) {
-      val errors = validateMihomoYaml(normalizedText)
-      if (errors.isNotEmpty()) {
-        val detail = failureDetail ?: errors.joinToString("\n")
-        queuePendingChange(
-          MihomoPendingChange(
-            id = "validation-${errors.hashCode()}",
-            title = context.getString(R.string.mihomo_pending_save_failed_title),
-            message = "Config has ${errors.size} validation error${if (errors.size > 1) "s" else ""}",
-            detail = detail,
-            yaml = normalizedText,
-          )
-        )
-        showSnack("Fix ${errors.size} error${if (errors.size > 1) "s" else ""} before saving")
-        return
-      }
+    val id = when (edit) {
+      is MihomoYamlEdit.Document -> "save-failed-document"
+      is MihomoYamlEdit.Sections -> "save-failed-${edit.keys.sorted().joinToString(",")}"
     }
-    yamlSaving = true
-    actions.saveText("$basePath/config", normalizedText) { ok ->
-      yamlSaving = false
-      if (ok) {
-        yamlText = normalizedText
-        lastSavedYamlText = normalizedText
-        pendingChanges = pendingChanges.filter { it.yaml.trimEnd() != normalizedText.trimEnd() }
-        afterSuccess?.invoke()
+    writeYamlConfig(listOf(edit), displayedYamlDraft.revision, afterSuccess) { result ->
+      if (result.ok) {
+        removePendingChange(id)
         if (notify) showSnack(context.getString(R.string.saved_apply_after_restart))
       } else {
         val detail = failureDetail ?: context.getString(R.string.mihomo_save_failed_unknown_reason)
         queuePendingChange(
           MihomoPendingChange(
-            id = "save-failed-${normalizedText.hashCode()}",
+            id = id,
             title = context.getString(R.string.mihomo_pending_save_failed_title),
             message = context.getString(R.string.mihomo_pending_save_failed_desc),
             detail = detail,
-            yaml = normalizedText,
+            edit = edit.retryAgainst(result.basedOn),
           )
         )
         showSnack(context.getString(R.string.save_failed))
@@ -2684,6 +2609,17 @@ fun MihomoProfileScreen(
         }
       }
     }
+    if (yamlLoadFailed) {
+      Card {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(stringResource(R.string.load_failed))
+          OutlinedButton(onClick = {
+            yamlLoadFailed = false
+            yamlLoadAttempt++
+          }) { Text(stringResource(R.string.retry)) }
+        }
+      }
+    }
 
     if (mihomoIpv4SelfOverlap || mihomoIpv4Conflict) {
       Surface(
@@ -2700,7 +2636,8 @@ fun MihomoProfileScreen(
       }
     }
 
-    when (selectedTab) {
+    // Keep YAML editors unavailable until a fresh config read succeeds.
+    if (yamlWriter != null || selectedTab == 0 || selectedTab == 8 || selectedTab == 9) when (selectedTab) {
       0 -> MihomoGeneralTab(
         profile = profile,
         tunText = tunText,
@@ -2720,8 +2657,8 @@ fun MihomoProfileScreen(
         profile = profile,
         yamlText = yamlText,
         usedControllerPorts = usedMihomoControllerPorts,
-        onSaveYaml = { updated ->
-          saveYaml(updated, afterSuccess = {
+        onSaveYaml = { edit ->
+          saveYamlEdit(edit, afterSuccess = {
             actions.clearMihomoProfileUi(profile)
           })
         },
@@ -2730,17 +2667,20 @@ fun MihomoProfileScreen(
         profile = profile,
         yamlText = yamlText,
         usedControllerPorts = usedMihomoControllerPorts,
-        onYamlChange = { yamlText = it },
+        onYamlChange = { yamlDraft = yamlDraft.edit(it) },
         saving = yamlSaving,
-        hasChanges = yamlText != lastSavedYamlText,
+        hasChanges = displayedYamlDraft.hasChanges,
         onSaveYaml = { updated, failureDetail, clearUiAfterSave ->
-          saveYaml(
-            updated,
+          saveYamlEdit(
+            MihomoYamlEdit.Document(updated, displayedYamlDraft.savedText),
             failureDetail = failureDetail,
             afterSuccess = if (clearUiAfterSave) { { actions.clearMihomoProfileUi(profile) } } else null,
           )
         },
-        onRestoreSample = { yamlText = mihomoSampleConfig(profile, nextFreeMihomoControllerPort(usedMihomoControllerPorts)) },
+        onRestoreSample = {
+          val sample = mihomoSampleConfig(profile, nextFreeMihomoControllerPort(usedMihomoControllerPorts))
+          yamlDraft = yamlDraft.edit(sample)
+        },
       )
       3 -> MihomoRawSectionEditorTab(
         title = stringResource(R.string.mihomo_dns_title),
@@ -2748,35 +2688,34 @@ fun MihomoProfileScreen(
         section = "dns",
         yamlText = yamlText,
         defaultText = mihomoDefaultDnsSection(),
-        onSaveYaml = { updated -> saveYaml(updated, notify = false, skipValidation = true) },
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
       )
       4 -> MihomoProxiesBuilderTab(
         yamlText = yamlText,
-        onSaveYaml = { updated -> saveYaml(updated, notify = false, skipValidation = true) },
-        onQueuePendingChange = { proxyName, pendingYaml ->
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
+        onQueuePendingChange = { proxyName ->
           queuePendingChange(
             MihomoPendingChange(
               id = "mihomo-proxy-group-$proxyName",
               title = context.getString(R.string.mihomo_pending_add_proxy_group_title),
               message = context.getString(R.string.mihomo_pending_add_proxy_group_desc, proxyName),
               detail = "Proxy",
-              yaml = pendingYaml,
-              addProxyToDefaultGroup = proxyName,
+              edit = MihomoYamlEdit.Sections(setOf("proxy-groups")) { addMihomoProxyToDefaultGroup(it, proxyName) },
             )
           )
         },
       )
       5 -> MihomoGroupsBuilderTab(
         yamlText = yamlText,
-        onSaveYaml = { updated -> saveYaml(updated, notify = false, skipValidation = true) },
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
       )
       6 -> MihomoRulesBuilderTab(
         yamlText = yamlText,
-        onSaveYaml = { updated -> saveYaml(updated, notify = false, skipValidation = true) },
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
       )
       7 -> MihomoProvidersBuilderTab(
         yamlText = yamlText,
-        onSaveYaml = { updated -> saveYaml(updated, notify = false, skipValidation = true) },
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
       )
       8 -> MihomoProfileSubscriptionsTab(
         selectedIds = selectedSubscriptionIds,
@@ -2790,6 +2729,8 @@ fun MihomoProfileScreen(
           path = "$basePath/apps/user",
           actions = actions,
           snackHost = snackHost,
+      programs = programs,
+          saveFailedMessage = stringResource(R.string.mihomo_app_conflict_error),
           onSavedSelection = {
             selectedApps = it
             appCount = it.size
@@ -2812,7 +2753,7 @@ fun MihomoProfileScreen(
       }
       else -> MihomoAdvancedCompatibilityTab(
         yamlText = yamlText,
-        onSaveYaml = { updated -> saveYaml(updated, notify = false) },
+        onSaveYaml = { edit -> saveYamlEdit(edit, notify = false) },
       )
     }
 
@@ -2831,9 +2772,9 @@ fun MihomoProfileScreen(
       compact = compact,
       saving = yamlSaving,
       onToggle = { pendingExpanded = !pendingExpanded },
-      onApply = { change -> savePendingChange(change) },
+      onApply = { change -> applyPendingChanges(listOf(change)) },
       onDiscard = { change -> removePendingChange(change.id) },
-      onApplyAll = { saveAllPendingChanges() },
+      onApplyAll = { applyPendingChanges(pendingChanges) },
       onDiscardAll = { pendingChanges = emptyList(); pendingExpanded = false },
     )
   }
@@ -3279,7 +3220,6 @@ private fun MihomoYamlTab(
   } else {
     stringResource(R.string.mihomo_save_failed_unknown_reason)
   }
-  val yamlErrors = remember(yamlText) { validateMihomoYaml(yamlText) }
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.76f)),
     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.14f)),
@@ -3298,31 +3238,7 @@ private fun MihomoYamlTab(
         label = { Text("config.yaml") },
         textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
         minLines = 16,
-        isError = yamlErrors.isNotEmpty(),
       )
-      if (yamlErrors.isNotEmpty()) {
-        Surface(
-          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.38f),
-          shape = MaterialTheme.shapes.medium,
-          border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.24f)),
-        ) {
-          Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-              "${yamlErrors.size} error${if (yamlErrors.size > 1) "s" else ""}",
-              style = MaterialTheme.typography.labelMedium,
-              fontWeight = FontWeight.SemiBold,
-              color = MaterialTheme.colorScheme.error,
-            )
-            yamlErrors.forEach { err ->
-              Text(
-                "• $err",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
-              )
-            }
-          }
-        }
-      }
       Text(
         stringResource(R.string.mihomo_managed_fields_warning),
         style = MaterialTheme.typography.bodySmall,
@@ -3453,7 +3369,7 @@ private fun MihomoDashboardTab(
   profile: String,
   yamlText: String,
   usedControllerPorts: Set<Int>,
-  onSaveYaml: (String) -> Unit,
+  onSaveYaml: (MihomoYamlEdit.Sections) -> Unit,
 ) {
   val desiredExternalUiPath = remember(profile) { defaultMihomoExternalUiPath(profile) }
   val currentUrl = remember(yamlText, profile) { extractTopLevelScalar(yamlText, "external-ui-url") }
@@ -3465,10 +3381,10 @@ private fun MihomoDashboardTab(
   }
   val initialSecret = remember(yamlText, profile) { extractTopLevelScalar(yamlText, "secret") }
   val initialDashboardUrl = remember(currentUrl) { currentUrl.ifBlank { mihomoDashboardPresets.first().url } }
-  var controller by remember(yamlText, profile, initialController) { mutableStateOf(initialController) }
-  var secret by remember(yamlText, profile) { mutableStateOf(initialSecret) }
-  var selectedPreset by remember(yamlText, profile) { mutableStateOf(initialPreset) }
-  var customUrl by remember(yamlText, profile) { mutableStateOf(if (initialPreset == null) currentUrl else "") }
+  var controller by remember(profile, initialController) { mutableStateOf(initialController) }
+  var secret by remember(profile, initialSecret) { mutableStateOf(initialSecret) }
+  var selectedPreset by remember(profile, currentUrl) { mutableStateOf(initialPreset) }
+  var customUrl by remember(profile, currentUrl) { mutableStateOf(if (initialPreset == null) currentUrl else "") }
   var presetMenuExpanded by remember { mutableStateOf(false) }
   val customTitle = stringResource(R.string.mihomo_dashboard_custom)
   val selectedTitle = selectedPreset?.title ?: customTitle
@@ -3478,17 +3394,6 @@ private fun MihomoDashboardTab(
   val controllerPortConflict = controllerPort != null && controllerPort in usedControllerPorts
   val controllerValid = controllerPort != null && !controllerPortConflict
   val normalizedFinalDashboardUrl = finalDashboardUrl.ifBlank { mihomoDashboardPresets.first().url }
-  val dashboardYaml = remember(yamlText, finalController, secret, normalizedFinalDashboardUrl, desiredExternalUiPath) {
-    replaceTopLevelScalars(
-      yamlText,
-      linkedMapOf(
-        "external-controller" to finalController,
-        "secret" to yamlQuote(secret),
-        "external-ui" to yamlQuote(desiredExternalUiPath),
-        "external-ui-url" to yamlQuote(normalizedFinalDashboardUrl),
-      ),
-    )
-  }
   val hasChanges =
     finalController != currentController ||
       secret != initialSecret ||
@@ -3584,7 +3489,13 @@ private fun MihomoDashboardTab(
 
       Button(
         onClick = {
-          onSaveYaml(dashboardYaml)
+          val changes = linkedMapOf(
+            "external-controller" to finalController,
+            "secret" to yamlQuote(secret),
+            "external-ui" to yamlQuote(desiredExternalUiPath),
+            "external-ui-url" to yamlQuote(normalizedFinalDashboardUrl),
+          )
+          onSaveYaml(MihomoYamlEdit.Sections(changes.keys) { replaceTopLevelScalars(it, changes) })
         },
         enabled = controllerValid && hasChanges,
         modifier = Modifier.fillMaxWidth(),
@@ -3598,24 +3509,41 @@ private fun MihomoDashboardTab(
   }
 }
 
+private class MihomoYamlListEditor(itemsInYaml: List<String>) {
+  private var draft by mutableStateOf(MihomoYamlListDraft(itemsInYaml))
+
+  operator fun getValue(thisRef: Any?, property: KProperty<*>): List<String> = draft.items
+  operator fun setValue(thisRef: Any?, property: KProperty<*>, items: List<String>) {
+    draft = draft.copy(items = items)
+  }
+
+  fun observe(items: List<String>) { draft = draft.observe(items) }
+  fun canSubmit(candidate: List<String>): Boolean = draft.canSubmit(candidate)
+  fun markSubmitted(items: List<String>) { draft = draft.afterSubmit(items) }
+}
+
+@Composable
+private fun rememberMihomoYamlListEditor(itemsInYaml: List<String>): MihomoYamlListEditor {
+  val editor = remember { MihomoYamlListEditor(itemsInYaml) }
+  LaunchedEffect(itemsInYaml) { editor.observe(itemsInYaml) }
+  return editor
+}
+
 @Composable
 private fun MihomoProxiesBuilderTab(
   yamlText: String,
-  onSaveYaml: (String) -> Unit,
-  onQueuePendingChange: (String, String) -> Unit,
+  onSaveYaml: (MihomoYamlEdit.Sections) -> Unit,
+  onQueuePendingChange: (String) -> Unit,
 ) {
   val sectionText = remember(yamlText) { extractTopLevelYamlSection(yamlText, "proxies") }
-  var blocks by remember(sectionText) { mutableStateOf(parseYamlListBlocks(sectionText).map { it.raw }) }
+  val itemsInYaml = remember(sectionText) { parseYamlListBlocks(sectionText).map { it.raw } }
+  val editor = rememberMihomoYamlListEditor(itemsInYaml)
+  var blocks by editor
   var editIndex by remember { mutableStateOf<Int?>(null) }
   var showAdd by remember { mutableStateOf(false) }
-  var lastSavedSection by remember(sectionText) { mutableStateOf(sectionText.trimEnd()) }
   val parsed = remember(blocks) { parseYamlListBlocks(buildYamlListSection("proxies", blocks)) }
-  val serializedSection = remember(blocks) { buildYamlListSection("proxies", blocks).trimEnd() }
-  val currentYamlWithProxiesSnapshot = remember(yamlText, blocks) {
-    replaceTopLevelYamlSection(yamlText, "proxies", buildYamlListSection("proxies", blocks))
-  }
-  val defaultGroupProxyNames = remember(currentYamlWithProxiesSnapshot) {
-    parseYamlListBlocks(extractTopLevelYamlSection(currentYamlWithProxiesSnapshot, "proxy-groups"))
+  val defaultGroupProxyNames = remember(yamlText) {
+    parseYamlListBlocks(extractTopLevelYamlSection(yamlText, "proxy-groups"))
       .map { readMihomoGroupDraft(it.raw) }
       .firstOrNull { it.name == "Proxy" }
       ?.proxies
@@ -3623,13 +3551,13 @@ private fun MihomoProxiesBuilderTab(
       .orEmpty()
   }
 
-  fun currentYamlWithProxies(): String = currentYamlWithProxiesSnapshot
-
-  LaunchedEffect(serializedSection) {
-    if (serializedSection == lastSavedSection.trimEnd()) return@LaunchedEffect
+  LaunchedEffect(blocks) {
+    val candidate = blocks
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
     delay(MIHOMO_AUTOSAVE_DELAY_MS)
-    onSaveYaml(currentYamlWithProxies())
-    lastSavedSection = serializedSection
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
+    onSaveYaml(mihomoYamlSection("proxies", buildYamlListSection("proxies", candidate)))
+    editor.markSubmitted(candidate)
   }
 
   if (showAdd) {
@@ -3639,10 +3567,7 @@ private fun MihomoProxiesBuilderTab(
         val newBlocks = blocks + presetYaml
         val proxyName = readMihomoBlockScalar(presetYaml, "name")
           .ifBlank { parseYamlListBlocks("proxies:\n$presetYaml").firstOrNull()?.name.orEmpty() }
-        val withProxy = replaceTopLevelYamlSection(yamlText, "proxies", buildYamlListSection("proxies", newBlocks))
-        if (proxyName.isNotBlank()) {
-          onQueuePendingChange(proxyName, addMihomoProxyToDefaultGroup(withProxy, proxyName))
-        }
+        if (proxyName.isNotBlank()) onQueuePendingChange(proxyName)
         blocks = newBlocks
         showAdd = false
       },
@@ -3716,8 +3641,12 @@ private fun MihomoProxiesBuilderTab(
             extraActionLabel = if (item.name.isNotBlank() && item.name != "Unnamed" && item.name !in defaultGroupProxyNames) stringResource(R.string.mihomo_add_to_proxy_group) else null,
             onExtraAction = if (item.name.isNotBlank() && item.name != "Unnamed" && item.name !in defaultGroupProxyNames) {
               {
-                onSaveYaml(addMihomoProxyToDefaultGroup(currentYamlWithProxies(), item.name))
-                lastSavedSection = serializedSection
+                val candidate = blocks
+                val section = buildYamlListSection("proxies", candidate)
+                onSaveYaml(MihomoYamlEdit.Sections(setOf("proxies", "proxy-groups")) { latest ->
+                  addMihomoProxyToDefaultGroup(replaceTopLevelYamlSection(latest, "proxies", section), item.name)
+                })
+                editor.markSubmitted(candidate)
               }
             } else null,
           )
@@ -3930,22 +3859,24 @@ private fun MihomoAddProxyDialog(onDismiss: () -> Unit, onAdd: (String) -> Unit)
 }
 
 @Composable
-private fun MihomoGroupsBuilderTab(yamlText: String, onSaveYaml: (String) -> Unit) {
+private fun MihomoGroupsBuilderTab(yamlText: String, onSaveYaml: (MihomoYamlEdit.Sections) -> Unit) {
   val sectionText = remember(yamlText) { extractTopLevelYamlSection(yamlText, "proxy-groups") }
   val policyNames = remember(yamlText) { mihomoGroupPolicyNamesFromYaml(yamlText) }
   val providerNames = remember(yamlText) { proxyProviderNamesFromYaml(yamlText) }
-  var blocks by remember(sectionText) { mutableStateOf(parseYamlListBlocks(sectionText).map { sanitizeMihomoGroupRaw(it.raw) }) }
+  val itemsInYaml = remember(sectionText) { parseYamlListBlocks(sectionText).map { sanitizeMihomoGroupRaw(it.raw) } }
+  val editor = rememberMihomoYamlListEditor(itemsInYaml)
+  var blocks by editor
   var editIndex by remember { mutableStateOf<Int?>(null) }
   var showAdd by remember { mutableStateOf(false) }
-  var lastSavedSection by remember(sectionText) { mutableStateOf(sectionText.trimEnd()) }
   val parsed = remember(blocks) { parseYamlListBlocks(buildYamlListSection("proxy-groups", blocks)) }
-  val serializedSection = remember(blocks) { buildYamlListSection("proxy-groups", blocks).trimEnd() }
 
-  LaunchedEffect(serializedSection) {
-    if (serializedSection == lastSavedSection.trimEnd()) return@LaunchedEffect
+  LaunchedEffect(blocks) {
+    val candidate = blocks
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
     delay(MIHOMO_AUTOSAVE_DELAY_MS)
-    onSaveYaml(replaceTopLevelYamlSection(yamlText, "proxy-groups", buildYamlListSection("proxy-groups", blocks)))
-    lastSavedSection = serializedSection
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
+    onSaveYaml(mihomoYamlSection("proxy-groups", buildYamlListSection("proxy-groups", candidate)))
+    editor.markSubmitted(candidate)
   }
 
   if (showAdd) {
@@ -4341,21 +4272,22 @@ private fun MihomoEditGroupDialog(initialRaw: String, policyNames: List<String>,
 
 
 @Composable
-private fun MihomoRulesBuilderTab(yamlText: String, onSaveYaml: (String) -> Unit) {
+private fun MihomoRulesBuilderTab(yamlText: String, onSaveYaml: (MihomoYamlEdit.Sections) -> Unit) {
   val sectionText = remember(yamlText) { extractTopLevelYamlSection(yamlText, "rules") }
-  var rules by remember(sectionText) {
-    mutableStateOf(sectionText.lines().drop(1).map { it.trim() }.filter { it.startsWith("- ") }.map { it.removePrefix("- ").trim() })
-  }
+  val itemsInYaml = remember(sectionText) { readMihomoRuleBuilderItems(sectionText) }
+  val editor = rememberMihomoYamlListEditor(itemsInYaml)
+  var rules by editor
   var editIndex by remember { mutableStateOf<Int?>(null) }
   var showAdd by remember { mutableStateOf(false) }
-  var lastSavedSection by remember(sectionText) { mutableStateOf(sectionText.trimEnd()) }
-  val serializedSection = remember(rules) { "rules:\n" + rules.joinToString("\n") { "  - $it" } + "\n" }
 
-  LaunchedEffect(serializedSection) {
-    if (serializedSection.trimEnd() == lastSavedSection.trimEnd()) return@LaunchedEffect
+  LaunchedEffect(rules) {
+    val candidate = rules
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
     delay(MIHOMO_AUTOSAVE_DELAY_MS)
-    onSaveYaml(replaceTopLevelYamlSection(yamlText, "rules", serializedSection))
-    lastSavedSection = serializedSection.trimEnd()
+    if (!editor.canSubmit(candidate)) return@LaunchedEffect
+    val section = "rules:\n" + candidate.joinToString("\n") { "  - $it" } + "\n"
+    onSaveYaml(mihomoYamlSection("rules", section))
+    editor.markSubmitted(candidate)
   }
 
   if (showAdd) MihomoAddRuleDialog(onDismiss = { showAdd = false }, onAdd = { rule -> rules = rules + rule; showAdd = false })
@@ -4457,29 +4389,37 @@ private fun MihomoAddRuleDialog(onDismiss: () -> Unit, onAdd: (String) -> Unit) 
 }
 
 @Composable
-private fun MihomoProvidersBuilderTab(yamlText: String, onSaveYaml: (String) -> Unit) {
+private fun MihomoProvidersBuilderTab(yamlText: String, onSaveYaml: (MihomoYamlEdit.Sections) -> Unit) {
   val initialProxySection = remember(yamlText) { extractTopLevelYamlSection(yamlText, "proxy-providers") }
   val initialRuleSection = remember(yamlText) { extractTopLevelYamlSection(yamlText, "rule-providers") }
-  var proxyBlocks by remember(initialProxySection) { mutableStateOf(parseProviderBlocks(initialProxySection).map { it.raw }) }
-  var ruleBlocks by remember(initialRuleSection) { mutableStateOf(parseProviderBlocks(initialRuleSection).map { it.raw }) }
+  val proxyEditor = rememberMihomoYamlListEditor(remember(initialProxySection) { parseProviderBlocks(initialProxySection).map { it.raw } })
+  val ruleEditor = rememberMihomoYamlListEditor(remember(initialRuleSection) { parseProviderBlocks(initialRuleSection).map { it.raw } })
+  var proxyBlocks by proxyEditor
+  var ruleBlocks by ruleEditor
   var editProxyIndex by remember { mutableStateOf<Int?>(null) }
   var editRuleIndex by remember { mutableStateOf<Int?>(null) }
   var addProxy by remember { mutableStateOf(false) }
   var addRule by remember { mutableStateOf(false) }
-  var lastSavedProxySection by remember(initialProxySection) { mutableStateOf(initialProxySection.trimEnd()) }
-  var lastSavedRuleSection by remember(initialRuleSection) { mutableStateOf(initialRuleSection.trimEnd()) }
   val proxyProviders = remember(proxyBlocks) { parseProviderBlocks(buildProviderSection("proxy-providers", proxyBlocks)) }
   val ruleProviders = remember(ruleBlocks) { parseProviderBlocks(buildProviderSection("rule-providers", ruleBlocks)) }
-  val serializedProxySection = remember(proxyBlocks) { buildProviderSection("proxy-providers", proxyBlocks).trimEnd() }
-  val serializedRuleSection = remember(ruleBlocks) { buildProviderSection("rule-providers", ruleBlocks).trimEnd() }
 
-  LaunchedEffect(serializedProxySection, serializedRuleSection) {
-    if (serializedProxySection == lastSavedProxySection.trimEnd() && serializedRuleSection == lastSavedRuleSection.trimEnd()) return@LaunchedEffect
+  LaunchedEffect(proxyBlocks, ruleBlocks) {
+    val pendingProxy = proxyBlocks
+    val pendingRule = ruleBlocks
+    if (!proxyEditor.canSubmit(pendingProxy) && !ruleEditor.canSubmit(pendingRule)) return@LaunchedEffect
     delay(MIHOMO_AUTOSAVE_DELAY_MS)
-    val withProxy = replaceTopLevelYamlSection(yamlText, "proxy-providers", buildProviderSection("proxy-providers", proxyBlocks))
-    onSaveYaml(replaceTopLevelYamlSection(withProxy, "rule-providers", buildProviderSection("rule-providers", ruleBlocks)))
-    lastSavedProxySection = serializedProxySection
-    lastSavedRuleSection = serializedRuleSection
+    val writeProxy = proxyEditor.canSubmit(pendingProxy)
+    val writeRule = ruleEditor.canSubmit(pendingRule)
+    val changes = buildMap {
+      if (writeProxy) put("proxy-providers", buildProviderSection("proxy-providers", pendingProxy))
+      if (writeRule) put("rule-providers", buildProviderSection("rule-providers", pendingRule))
+    }
+    if (changes.isEmpty()) return@LaunchedEffect
+    onSaveYaml(MihomoYamlEdit.Sections(changes.keys) { latest ->
+      changes.entries.fold(latest) { yaml, (key, content) -> replaceTopLevelYamlSection(yaml, key, content) }
+    })
+    if (writeProxy) proxyEditor.markSubmitted(pendingProxy)
+    if (writeRule) ruleEditor.markSubmitted(pendingRule)
   }
 
   if (addProxy) MihomoAddProviderDialog(ruleProvider = false, onDismiss = { addProxy = false }, onAdd = { raw -> proxyBlocks = proxyBlocks + raw; addProxy = false })
@@ -5470,38 +5410,29 @@ private fun MihomoRawSectionEditorTab(
   section: String,
   yamlText: String,
   defaultText: String,
-  onSaveYaml: (String) -> Unit,
+  onSaveYaml: (MihomoYamlEdit.Sections) -> Unit,
 ) {
-  // Keep the editor's own text alive across autosaves: keying it on yamlText
-  // discarded the local state right after every save and dropped IME focus.
-  var text by remember(section) {
+  val savedSection = remember(yamlText, section) {
     val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd()
-    mutableStateOf(if (extracted == "$section:") "" else extracted)
+    extracted.takeUnless { it == "$section:" }.orEmpty()
   }
-  var lastSaved by remember(section) {
-    val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd()
-    mutableStateOf(if (extracted == "$section:") "" else extracted)
-  }
-  LaunchedEffect(yamlText, section) {
-    val extracted = extractTopLevelYamlSection(yamlText, section).trimEnd().let {
-      if (it == "$section:") "" else it
+  // An acknowledgement or another editor's save must not replace newer input.
+  var text by remember(section) { mutableStateOf(savedSection) }
+  var observedSection by remember(section) { mutableStateOf(savedSection) }
+  var lastSubmitted by remember(section) { mutableStateOf(savedSection) }
+  LaunchedEffect(savedSection) {
+    if (text.trimEnd() == observedSection && observedSection == lastSubmitted) {
+      text = savedSection
+      lastSubmitted = savedSection
     }
-    if (extracted != lastSaved) {
-      text = extracted
-      lastSaved = extracted
-    }
+    observedSection = savedSection
   }
   LaunchedEffect(text) {
-    if (text.trimEnd() == lastSaved.trimEnd()) return@LaunchedEffect
-    delay(MIHOMO_AUTOSAVE_DELAY_MS)
     val cleaned = text.trimEnd()
-    val updated = if (cleaned.isBlank() || cleaned == "$section:") {
-      replaceTopLevelYamlSection(yamlText, section, "")
-    } else {
-      replaceTopLevelYamlSection(yamlText, section, cleaned + "\n")
-    }
-    onSaveYaml(updated)
-    lastSaved = cleaned
+    if (cleaned == lastSubmitted) return@LaunchedEffect
+    delay(MIHOMO_AUTOSAVE_DELAY_MS)
+    onSaveYaml(mihomoYamlSection(section, cleaned.takeUnless { it == "$section:" }.orEmpty()))
+    lastSubmitted = cleaned
   }
   Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.76f)),
@@ -5526,7 +5457,7 @@ private fun MihomoRawSectionEditorTab(
 }
 
 @Composable
-private fun MihomoAdvancedCompatibilityTab(yamlText: String, onSaveYaml: (String) -> Unit) {
+private fun MihomoAdvancedCompatibilityTab(yamlText: String, onSaveYaml: (MihomoYamlEdit.Sections) -> Unit) {
   Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
     Card(
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.76f)),

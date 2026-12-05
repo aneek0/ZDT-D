@@ -1,5 +1,6 @@
 pub(in crate::api) mod amneziawg;
 pub(in crate::api) mod dnscrypt;
+pub(in crate::api) mod hysteria2;
 pub(in crate::api) mod mieru;
 pub(in crate::api) mod mihomo;
 pub(in crate::api) mod myprogram;
@@ -11,6 +12,7 @@ pub(in crate::api) mod operaproxy;
 pub(in crate::api) mod singbox;
 pub(in crate::api) mod singbox_lx;
 pub(in crate::api) mod tgwsproxy;
+pub(in crate::api) mod urnetwork;
 pub(in crate::api) mod tor;
 pub(in crate::api) mod tun2socks;
 pub(in crate::api) mod wireproxy;

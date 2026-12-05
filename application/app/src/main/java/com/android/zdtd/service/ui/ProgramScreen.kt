@@ -95,7 +95,7 @@ fun ProgramScreen(
 
   val scope = rememberCoroutineScope()
 
-  val hasStrategicFiles = program.id == "nfqws" || program.id == "nfqws2"
+  val hasStrategicFiles = program.id == "nfqws2"
   var programTab by rememberSaveable(program.id) { mutableStateOf(0) }
   var dnscryptTab by rememberSaveable(program.id) { mutableStateOf(0) }
 
@@ -340,6 +340,12 @@ isProfileProgramType(program.type) -> {
       program.id == "tor" -> {
         item {
           TorSection(program = program, actions = actions, snackHost = snackHost)
+        }
+      }
+
+      program.id == "urnetwork" -> {
+        item {
+          UrnetworkSection(program = program, programs = programs, actions = actions, snackHost = snackHost)
         }
       }
 

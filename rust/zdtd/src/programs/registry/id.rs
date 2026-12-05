@@ -9,6 +9,7 @@ pub enum ProgramId {
     TgwsProxy,
     SingBox,
     SingBoxLx,
+    Hysteria2,
     WireProxy,
     Tor,
     MyProxy,
@@ -21,6 +22,7 @@ pub enum ProgramId {
     Mieru,
     ProxyInfo,
     BlockedQuic,
+    Urnetwork,
 }
 
 impl ProgramId {

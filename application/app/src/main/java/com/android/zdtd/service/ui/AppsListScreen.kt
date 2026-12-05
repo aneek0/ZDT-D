@@ -102,7 +102,9 @@ fun AppsListScreen(
     }
   }
   val all = remember(programs, unavailableProgramIds) {
-    programs.filterNot { it.id in unavailableProgramIds }
+    programs.filterNot { p ->
+      (p.id in unavailableProgramIds) || (p.id == "urnetwork" && !p.enabled)
+    }
   }
   val filtered = remember(all, q) {
     if (q.isBlank()) {
@@ -1042,6 +1044,8 @@ internal fun programIconRes(id: String): Int? {
     "mieru" -> R.drawable.ic_tool_mieru
     "sing-box" -> R.drawable.ic_tool_sing_box
     "sing-box-lx" -> R.drawable.ic_tool_sing_box
+    "hysteria2" -> R.drawable.ic_tool_hysteria2
+    "urnetwork" -> R.drawable.ic_tool_urnetwork
     else -> null
   }
 }
@@ -1065,6 +1069,7 @@ internal fun programIcon(id: String): ImageVector {
     "sing-box" -> Icons.Outlined.Extension
     "sing-box-lx" -> Icons.Outlined.Extension
     "tgwsproxy" -> Icons.Outlined.AddCircleOutline
+    "urnetwork" -> Icons.Outlined.Extension
     else -> Icons.Outlined.Extension
   }
 }

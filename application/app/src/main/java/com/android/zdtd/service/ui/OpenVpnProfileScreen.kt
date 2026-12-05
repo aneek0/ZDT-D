@@ -1,7 +1,5 @@
 package com.android.zdtd.service.ui
 
-import android.content.Context
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -50,11 +48,13 @@ import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -71,14 +71,15 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.android.zdtd.service.R
 import com.android.zdtd.service.ZdtdActions
-import com.android.zdtd.service.io.ExternalTextImport
 import com.android.zdtd.service.api.ApiModels
+import com.android.zdtd.service.io.VpnConfigFile
+import com.android.zdtd.service.io.readVpnConfigDocument
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
 import java.net.URLEncoder
 import java.util.Locale
 import kotlin.coroutines.resume
@@ -99,8 +100,17 @@ private val openVpnTunRegex = Regex("^[A-Za-z0-9_.-]{1,15}$")
 private val forbiddenTunNames = setOf("wlan0", "rmnet_data0", "eth0", "lo", "dummy0")
 private const val OPENVPN_AUTOSAVE_DELAY_MS = 1500L
 
-private suspend fun awaitUploadOpenVpnConfig(actions: ZdtdActions, profile: String, filename: String, file: File): Boolean =
-  suspendCancellableCoroutine { cont -> actions.uploadOpenVpnConfig(profile, filename, file) { cont.resume(it) } }
+private suspend fun awaitLoadJsonOpenVpn(actions: ZdtdActions, path: String): JSONObject? =
+  suspendCancellableCoroutine { cont -> actions.loadJsonData(path) { cont.resume(it) } }
+
+private suspend fun awaitLoadTextOpenVpn(actions: ZdtdActions, path: String): String? =
+  suspendCancellableCoroutine { cont -> actions.loadText(path) { cont.resume(it) } }
+
+private suspend fun awaitSaveJsonOpenVpn(actions: ZdtdActions, path: String, obj: JSONObject): Boolean =
+  suspendCancellableCoroutine { cont -> actions.saveJsonData(path, obj) { cont.resume(it) } }
+
+private suspend fun awaitSaveTextOpenVpn(actions: ZdtdActions, path: String, content: String): Boolean =
+  suspendCancellableCoroutine { cont -> actions.saveText(path, content) { cont.resume(it) } }
 
 private fun openVpnProfilePath(profile: String): String =
   "/api/programs/openvpn/profiles/${URLEncoder.encode(profile, "UTF-8")}"
@@ -165,9 +175,6 @@ private fun openVpnConfigWarnings(config: String): List<String> {
   return if (missing.isEmpty()) emptyList() else listOf("client.ovpn: ${missing.joinToString(", ")} not found")
 }
 
-private fun readOpenVpnTextFromUri(context: Context, uri: Uri): String? =
-  ExternalTextImport.readText(context, uri).getOrNull()
-
 private fun openVpnProfileIndex(name: String): Int {
   val n = name.trim()
   n.toIntOrNull()?.let { return it }
@@ -213,7 +220,8 @@ fun OpenVpnProgramScreen(
           if (created != null) {
             scope.launch {
               val tun = nextFreeVpnTunName(actions, programs, excludeProgramId = "openvpn", excludeProfile = created)
-              val ok = actions.awaitSaveJson(
+              val ok = awaitSaveJsonVpnTunGuard(
+                actions,
                 "${vpnProfileApiPath("openvpn", created)}/setting",
                 defaultOpenVpnSettingJson(tun),
               )
@@ -336,16 +344,14 @@ fun OpenVpnProfileScreen(
   val prof = program?.profiles?.firstOrNull { it.name == profile }
   val basePath = remember(profile) { openVpnProfilePath(profile) }
 
+  val configWrites = remember(profile) { VpnConfigWrites() }
+  val config by configWrites.state.collectAsState()
   var loading by remember(profile) { mutableStateOf(true) }
-  var uploading by remember(profile) { mutableStateOf(false) }
   var tunText by remember(profile) { mutableStateOf("tun1") }
   var dnsText by remember(profile) { mutableStateOf("94.140.14.14 94.140.15.15") }
   var endpointResolve by remember(profile) { mutableStateOf(true) }
-  var configText by remember(profile) { mutableStateOf("") }
   var syncedSetting by remember(profile) { mutableStateOf(OpenVpnSettingUi()) }
-  var syncedConfig by remember(profile) { mutableStateOf("") }
   var settingInitialized by remember(profile) { mutableStateOf(false) }
-  var configInitialized by remember(profile) { mutableStateOf(false) }
   var appCount by remember(profile) { mutableStateOf(0) }
   var usedVpnTuns by remember(profile) { mutableStateOf(emptySet<String>()) }
   var showConfigEditor by remember(profile) { mutableStateOf(false) }
@@ -357,14 +363,13 @@ fun OpenVpnProfileScreen(
   fun reload() {
     loading = true
     settingInitialized = false
-    configInitialized = false
     scope.launch {
       val usedTuns = loadUsedVpnTunNames(actions, programs, excludeProgramId = "openvpn", excludeProfile = profile)
-      val rawSetting = actions.awaitLoadJson("$basePath/setting")
+      val rawSetting = awaitLoadJsonOpenVpn(actions, "$basePath/setting")
       val loaded = parseOpenVpnSetting(rawSetting)
       val setting = if (isVpnTunNameUsed(loaded.tun, usedTuns)) loaded.copy(tun = nextFreeVpnTunName(usedTuns)) else loaded
-      val loadedConfig = actions.awaitLoadText("$basePath/config").orEmpty()
-      val apps = parsePkgList(actions.awaitLoadText("$basePath/apps/user").orEmpty()).size
+      val loadedConfig = awaitLoadTextOpenVpn(actions, "$basePath/config").orEmpty()
+      val apps = parsePkgList(awaitLoadTextOpenVpn(actions, "$basePath/apps/user").orEmpty()).size
 
       usedVpnTuns = usedTuns
       syncedSetting = loaded
@@ -373,9 +378,7 @@ fun OpenVpnProfileScreen(
       endpointResolve = setting.endpointResolve
       settingInitialized = true
 
-      syncedConfig = loadedConfig
-      configText = loadedConfig
-      configInitialized = true
+      configWrites.load(loadedConfig)
 
       appCount = apps
       loading = false
@@ -387,40 +390,33 @@ fun OpenVpnProfileScreen(
   val fileLauncher = rememberLauncherForActivityResult(
     contract = ActivityResultContracts.OpenDocument(),
     onResult = { uri ->
-      if (uri == null) return@rememberLauncherForActivityResult
-      val localText = readOpenVpnTextFromUri(context, uri)
-      val tmp = localText?.let {
-        ExternalTextImport.writeUtf8Temp(context, "openvpn_config_", ".ovpn", it).getOrNull()
-      }
-      if (localText == null || tmp == null) {
-        showSnack(context.getString(R.string.common_upload_failed))
-        return@rememberLauncherForActivityResult
-      }
-      configText = localText
-      uploading = true
+      if (uri == null || configWrites.state.value.importing) return@rememberLauncherForActivityResult
       scope.launch {
-        val ok = try {
-          awaitUploadOpenVpnConfig(actions, profile, "client.ovpn", tmp)
-        } finally {
-          runCatching { tmp.delete() }
-        }
-        uploading = false
-        if (ok) {
-          syncedConfig = localText
-          showSnack(context.getString(R.string.saved_apply_after_restart))
-        } else {
-          showSnack(context.getString(R.string.common_upload_failed))
+        // A pending picker result can arrive before the reopened profile finishes loading.
+        snapshotFlow { loading }.first { !it }
+        when (configWrites.importSelected(
+          read = { readVpnConfigDocument(context, uri) },
+          send = { text -> actions.uploadVpnConfigText(profile, VpnConfigFile.OPENVPN, text) },
+        )) {
+          VpnConfigWriteResult.COMMITTED -> showSnack(context.getString(R.string.saved_apply_after_restart))
+          VpnConfigWriteResult.REJECTED -> showSnack(context.getString(R.string.common_upload_failed))
+          VpnConfigWriteResult.SKIPPED -> Unit
         }
       }
     },
   )
+  fun pickConfig() {
+    if (!loading && !configWrites.state.value.importing) {
+      fileLauncher.launch(arrayOf("application/x-openvpn-profile", "text/*", "*/*"))
+    }
+  }
 
   val dnsParsed = remember(dnsText) { parseOpenVpnDnsInput(dnsText) }
   val tunNameConflict = remember(tunText, usedVpnTuns) { isVpnTunNameUsed(tunText, usedVpnTuns) }
   val tunValid = remember(tunText, tunNameConflict) { isValidOpenVpnTun(tunText) && !tunNameConflict }
-  val configBlank = configText.trim().isBlank()
-  val configWarnings = remember(configText) { if (configBlank) emptyList() else openVpnConfigWarnings(configText) }
-  val configLineCount = remember(configText) { configText.lines().count { it.isNotBlank() } }
+  val configBlank = config.text.isBlank()
+  val configWarnings = remember(config.text) { if (configBlank) emptyList() else openVpnConfigWarnings(config.text) }
+  val configLineCount = remember(config.text) { config.text.lines().count { it.isNotBlank() } }
 
   LaunchedEffect(tunText, dnsText, endpointResolve, settingInitialized) {
     if (!settingInitialized || loading) return@LaunchedEffect
@@ -429,7 +425,11 @@ fun OpenVpnProfileScreen(
     if (!isValidOpenVpnTun(tunText) || isVpnTunNameUsed(tunText, usedVpnTuns)) return@LaunchedEffect
     val current = OpenVpnSettingUi(tun = tunText.trim(), dns = dns, endpointResolve = endpointResolve)
     if (current == syncedSetting) return@LaunchedEffect
-val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(current.tun, current.dns, current.endpointResolve))
+    val ok = awaitSaveJsonOpenVpn(
+      actions,
+      "$basePath/setting",
+      buildOpenVpnSettingJson(current.tun, current.dns, current.endpointResolve),
+    )
     if (ok) {
       syncedSetting = current
     } else {
@@ -437,29 +437,27 @@ val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(curr
     }
   }
 
-  LaunchedEffect(configText, configInitialized) {
-    if (!configInitialized || loading || uploading) return@LaunchedEffect
+  LaunchedEffect(config.pendingText, loading, config.importing) {
+    if (loading || config.importing) return@LaunchedEffect
+    val expected = config.pendingText ?: return@LaunchedEffect
     delay(OPENVPN_AUTOSAVE_DELAY_MS)
-    if (configText == syncedConfig) return@LaunchedEffect
-    if (configText.trim().isBlank()) return@LaunchedEffect
-    val ok = actions.awaitSaveText("$basePath/config", configText)
-    if (ok) {
-      syncedConfig = configText
-    } else {
-      showSnack(context.getString(R.string.save_failed))
+    // Only the debounce is cancelled by typing; an issued PUT must drain before import.
+    scope.launch {
+      val result = configWrites.save(expected) { awaitSaveTextOpenVpn(actions, "$basePath/config", it) }
+      if (result == VpnConfigWriteResult.REJECTED) showSnack(context.getString(R.string.save_failed))
     }
   }
 
   if (showConfigEditor) {
     OpenVpnConfigEditorDialog(
       profile = profile,
-      text = configText,
+      text = config.text,
       loading = loading,
-      saving = uploading,
+      importing = config.importing,
       warnings = configWarnings,
       isEmpty = configBlank,
-      onTextChange = { configText = it },
-      onUpload = { fileLauncher.launch(arrayOf("application/x-openvpn-profile", "text/*", "*/*")) },
+      onTextChange = configWrites::edit,
+      onUpload = ::pickConfig,
       onDismiss = { showConfigEditor = false },
     )
   }
@@ -496,7 +494,7 @@ val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(curr
       }
     }
 
-    SectionCard(
+    OpenVpnSectionCard(
       title = stringResource(R.string.openvpn_settings_title),
       desc = stringResource(R.string.openvpn_autosave_hint),
       accent = Color(0xFF38BDF8),
@@ -562,9 +560,10 @@ val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(curr
       hasConfig = !configBlank,
       lineCount = configLineCount,
       warnings = configWarnings,
-      saving = uploading,
+      uploadEnabled = !loading && !config.importing,
+      importing = config.importing,
       onEdit = { showConfigEditor = true },
-      onUpload = { fileLauncher.launch(arrayOf("application/x-openvpn-profile", "text/*", "*/*")) },
+      onUpload = ::pickConfig,
     )
 
     AppListPickerCard(
@@ -573,6 +572,8 @@ val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(curr
       path = "$basePath/apps/user",
       actions = actions,
       snackHost = snackHost,
+      programs = programs,
+      saveFailedMessage = stringResource(R.string.openvpn_app_conflict_error),
       onSavedSelection = { appCount = it.size },
     )
 
@@ -596,12 +597,91 @@ val ok = actions.awaitSaveJson("$basePath/setting", buildOpenVpnSettingJson(curr
 }
 
 @Composable
+private fun OpenVpnSectionCard(
+  title: String,
+  desc: String? = null,
+  accent: Color = Color(0xFF38BDF8),
+  icon: (@Composable () -> Unit)? = null,
+  trailing: (@Composable () -> Unit)? = null,
+  content: (@Composable ColumnScope.() -> Unit)? = null,
+) {
+  val compact = rememberIsCompactWidth()
+  val shape = RoundedCornerShape(if (compact) 20.dp else 24.dp)
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = shape,
+    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.64f),
+    contentColor = MaterialTheme.colorScheme.onSurface,
+    border = BorderStroke(1.dp, accent.copy(alpha = 0.34f)),
+    tonalElevation = 0.dp,
+    shadowElevation = 0.dp,
+  ) {
+    Box(
+      modifier = Modifier
+        .fillMaxWidth()
+        .background(
+          Brush.linearGradient(
+            listOf(
+              accent.copy(alpha = 0.13f),
+              MaterialTheme.colorScheme.surface.copy(alpha = 0.05f),
+              Color.Transparent,
+            )
+          ),
+          shape = shape,
+        )
+        .padding(if (compact) 12.dp else 14.dp),
+    ) {
+      Column(verticalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp)) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(if (compact) 10.dp else 12.dp),
+        ) {
+          if (icon != null) {
+            Surface(
+              modifier = Modifier.size(if (compact) 42.dp else 46.dp),
+              shape = CircleShape,
+              color = accent.copy(alpha = 0.16f),
+              contentColor = accent,
+              border = BorderStroke(1.dp, accent.copy(alpha = 0.38f)),
+            ) {
+              Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { icon() }
+            }
+          }
+          Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Text(
+              title,
+              style = MaterialTheme.typography.titleSmall,
+              fontWeight = FontWeight.Bold,
+              color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.93f),
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+            if (desc != null) {
+              Text(
+                desc,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.62f),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+          if (trailing != null) trailing()
+        }
+        if (content != null) content()
+      }
+    }
+  }
+}
+
+@Composable
 private fun OpenVpnProfileEnabledCard(
   checked: Boolean,
   onCheckedChange: (Boolean) -> Unit,
 ) {
   val accent = if (checked) Color(0xFF22C55E) else Color(0xFFEF4444)
-  SectionCard(
+  OpenVpnSectionCard(
     title = stringResource(R.string.enabled_card_profile_title),
     desc = stringResource(R.string.enabled_card_apply_hint),
     accent = accent,
@@ -630,18 +710,19 @@ private fun OpenVpnConfigSummaryCard(
   hasConfig: Boolean,
   lineCount: Int,
   warnings: List<String>,
-  saving: Boolean,
+  uploadEnabled: Boolean,
+  importing: Boolean,
   onEdit: () -> Unit,
   onUpload: () -> Unit,
 ) {
-  SectionCard(
+  OpenVpnSectionCard(
     title = stringResource(R.string.openvpn_config_title),
     desc = stringResource(R.string.openvpn_config_summary_desc),
     accent = Color(0xFFA78BFA),
     icon = { Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(21.dp)) },
     trailing = {
       Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilledTonalIconButton(enabled = !saving, onClick = onUpload) {
+        FilledTonalIconButton(enabled = uploadEnabled, onClick = onUpload) {
           Icon(Icons.Default.CloudUpload, contentDescription = stringResource(R.string.common_upload_cd))
         }
         FilledTonalIconButton(onClick = onEdit) {
@@ -650,6 +731,7 @@ private fun OpenVpnConfigSummaryCard(
       }
     },
   ) {
+      if (importing) StableLinearProgressIndicator(visible = true)
       Text(
         if (hasConfig) stringResource(R.string.openvpn_config_summary_present_fmt, lineCount) else stringResource(R.string.openvpn_config_missing_warning),
         style = MaterialTheme.typography.bodySmall,
@@ -666,7 +748,7 @@ private fun OpenVpnConfigEditorDialog(
   profile: String,
   text: String,
   loading: Boolean,
-  saving: Boolean,
+  importing: Boolean,
   warnings: List<String>,
   isEmpty: Boolean,
   onTextChange: (String) -> Unit,
@@ -725,7 +807,7 @@ private fun OpenVpnConfigEditorDialog(
               )
             }
             Surface(shape = MaterialTheme.shapes.extraLarge, color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.85f)) {
-              IconButton(onClick = onUpload, modifier = Modifier.size(40.dp), enabled = !saving) {
+              IconButton(onClick = onUpload, modifier = Modifier.size(40.dp), enabled = !loading && !importing) {
                 Icon(Icons.Default.CloudUpload, contentDescription = stringResource(R.string.common_upload_cd))
               }
             }
@@ -746,7 +828,7 @@ private fun OpenVpnConfigEditorDialog(
               )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-              OutlinedButton(onClick = onUpload, enabled = !saving) {
+              OutlinedButton(onClick = onUpload, enabled = !loading && !importing) {
                 Icon(Icons.Default.CloudUpload, contentDescription = null)
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.common_upload_cd))
@@ -760,7 +842,7 @@ private fun OpenVpnConfigEditorDialog(
           }
         }
 
-        StableLinearProgressIndicator(visible = loading)
+        StableLinearProgressIndicator(visible = loading || importing)
 
         Text(
           stringResource(R.string.openvpn_config_desc),
@@ -780,6 +862,7 @@ private fun OpenVpnConfigEditorDialog(
             .fillMaxWidth()
             .weight(1f, fill = true),
           enabled = !loading,
+          readOnly = importing,
           label = { Text("client.ovpn") },
           singleLine = false,
           minLines = if (shortHeight) 10 else 14,

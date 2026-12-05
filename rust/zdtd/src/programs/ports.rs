@@ -95,28 +95,37 @@ fn collect_reserved_ports() -> BTreeSet<u16> {
 /// This is intended for *conflict checks* by programs that manage their own ports
 /// outside of the standard `*/port.json` profile layout (e.g. sing-box).
 pub fn collect_used_ports_for_conflict_check() -> Result<BTreeSet<u16>> {
-    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, false, false)
+    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, false, false, false)
 }
 
 pub fn collect_used_ports_for_conflict_check_excluding(
     exclude_singbox: bool,
     exclude_wireproxy: bool,
 ) -> Result<BTreeSet<u16>> {
-    collect_used_ports_for_conflict_check_excluding_programs(exclude_singbox, exclude_wireproxy, false, false, false, false, false)
+    collect_used_ports_for_conflict_check_excluding_programs(exclude_singbox, exclude_wireproxy, false, false, false, false, false, false)
 }
 
 pub fn collect_used_ports_for_conflict_check_excluding_mihomo() -> Result<BTreeSet<u16>> {
-    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, true, false, false)
+    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, true, false, false, false)
 }
 
 pub fn collect_used_ports_for_conflict_check_excluding_mieru() -> Result<BTreeSet<u16>> {
-    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, true, false)
+    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, true, false, false)
+}
+
+pub fn collect_used_ports_for_conflict_check_excluding_hysteria2() -> Result<BTreeSet<u16>> {
+    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, false, true, false)
 }
 
 /// Same global conflict scan, but excludes only sing-box-lx's own profile ports.
 /// The regular sing-box remains included so both cores can safely run together.
 pub fn collect_used_ports_for_conflict_check_excluding_singbox_lx() -> Result<BTreeSet<u16>> {
-    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, false, true)
+    collect_used_ports_for_conflict_check_excluding_programs(false, false, false, false, false, false, false, true)
+}
+
+/// Conflict scan for URnetwork's own start: everything except URnetwork's ports.
+pub fn collect_used_ports_for_conflict_check_excluding_urnetwork() -> Result<BTreeSet<u16>> {
+    collect_used_ports_inner(false, false, false, false, false, false, false, false, true)
 }
 
 pub fn collect_used_ports_for_conflict_check_excluding_programs(
@@ -126,7 +135,25 @@ pub fn collect_used_ports_for_conflict_check_excluding_programs(
     exclude_myproxy: bool,
     exclude_mihomo: bool,
     exclude_mieru: bool,
+    exclude_hysteria2: bool,
     exclude_singbox_lx: bool,
+) -> Result<BTreeSet<u16>> {
+    collect_used_ports_inner(
+        exclude_singbox, exclude_wireproxy, exclude_tor, exclude_myproxy,
+        exclude_mihomo, exclude_mieru, exclude_hysteria2, exclude_singbox_lx, false,
+    )
+}
+
+fn collect_used_ports_inner(
+    exclude_singbox: bool,
+    exclude_wireproxy: bool,
+    exclude_tor: bool,
+    exclude_myproxy: bool,
+    exclude_mihomo: bool,
+    exclude_mieru: bool,
+    exclude_hysteria2: bool,
+    exclude_singbox_lx: bool,
+    exclude_urnetwork: bool,
 ) -> Result<BTreeSet<u16>> {
     let mut used = collect_reserved_ports();
 
@@ -145,6 +172,9 @@ pub fn collect_used_ports_for_conflict_check_excluding_programs(
     if !exclude_wireproxy {
         used.extend(collect_defined_wireproxy_ports());
     }
+    if !exclude_hysteria2 {
+        used.extend(collect_defined_hysteria2_ports());
+    }
     if !exclude_tor {
         used.extend(collect_defined_tor_ports());
     }
@@ -159,6 +189,9 @@ pub fn collect_used_ports_for_conflict_check_excluding_programs(
         used.extend(collect_defined_mieru_ports());
     }
     used.extend(collect_defined_tgwsproxy_ports());
+    if !exclude_urnetwork {
+        used.extend(collect_defined_urnetwork_ports());
+    }
     Ok(used)
 }
 
@@ -268,6 +301,7 @@ fn collect_defined_singbox_ports_from(id: ProgramId) -> BTreeSet<u16> {
     used
 }
 
+
 fn collect_defined_singbox_ports() -> BTreeSet<u16> {
     collect_defined_singbox_ports_from(ProgramId::SingBox)
 }
@@ -275,6 +309,47 @@ fn collect_defined_singbox_ports() -> BTreeSet<u16> {
 fn collect_defined_singbox_lx_ports() -> BTreeSet<u16> {
     collect_defined_singbox_ports_from(ProgramId::SingBoxLx)
 }
+
+
+
+fn collect_defined_hysteria2_ports() -> BTreeSet<u16> {
+    let mut used = BTreeSet::new();
+    let root = program::working_program_root(ProgramId::Hysteria2).join("profile");
+    if let Ok(rd) = fs::read_dir(&root) {
+        for ent in rd.flatten() {
+            let profile_dir = ent.path();
+            if !profile_dir.is_dir() { continue; }
+            if profile_dir.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with('.')).unwrap_or(false) { continue; }
+            let setting_path = profile_dir.join("setting.json");
+            if let Ok(v) = read_json_value(&setting_path) {
+                let mode = v.get("mode").and_then(|x| x.as_str()).unwrap_or("t2s").trim().to_ascii_lowercase();
+                if !singbox_mode_is_vpn(&mode) {
+                    for key in ["t2s_port", "t2s_web_port"] {
+                        if let Some(port) = v.get(key).and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                            if port != 0 { used.insert(port); }
+                        }
+                    }
+                }
+            }
+            let server_root = profile_dir.join("server");
+            if let Ok(server_rd) = fs::read_dir(&server_root) {
+                for server_ent in server_rd.flatten() {
+                    let server_dir = server_ent.path();
+                    if !server_dir.is_dir() { continue; }
+                    if server_dir.file_name().and_then(|s| s.to_str()).map(|s| s.starts_with('.')).unwrap_or(false) { continue; }
+                    let setting_path = server_dir.join("setting.json");
+                    if let Ok(v) = read_json_value(&setting_path) {
+                        if let Some(port) = v.get("socks5_port").and_then(|x| x.as_u64()).and_then(|x| u16::try_from(x).ok()) {
+                            if port != 0 { used.insert(port); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    used
+}
+
 fn collect_defined_tor_ports() -> BTreeSet<u16> {
     let mut used = BTreeSet::new();
     let root = program::working_program_root(ProgramId::Tor);
@@ -323,7 +398,7 @@ fn next_free_port(mut start: u16, base: u16, used: &BTreeSet<u16>) -> Result<u16
 /// Ensure that *all* ports/queue numbers used by editable profile-based programs are unique
 /// and do not collide with fixed ports (dnscrypt, operaproxy, daemon API).
 ///
-/// We only rewrite ports for: nfqws, nfqws2, byedpi.
+/// We only rewrite ports for: nfqws, nfqws2, byedpi, dpitunnel.
 ///
 /// If a collision is found, we bump the conflicting entry to the next free number.
 pub fn normalize_ports() -> Result<()> {
@@ -331,6 +406,7 @@ pub fn normalize_ports() -> Result<()> {
     let mut used = reserved.clone();
     used.extend(collect_defined_singbox_ports());
     used.extend(collect_defined_singbox_lx_ports());
+    used.extend(collect_defined_hysteria2_ports());
     used.extend(collect_defined_wireproxy_ports());
     used.extend(collect_defined_tor_ports());
     used.extend(collect_defined_myproxy_ports());
@@ -339,6 +415,7 @@ pub fn normalize_ports() -> Result<()> {
     used.extend(collect_defined_mieru_ports());
 
     used.extend(collect_defined_tgwsproxy_ports());
+    used.extend(collect_defined_urnetwork_ports());
 
     let entries = collect_adjustable_ports().context("collect adjustable ports")?;
     let mut changed = 0usize;
@@ -397,6 +474,7 @@ pub fn suggest_port_for_new_profile(program: &str) -> Result<u16> {
 
     used.extend(collect_defined_singbox_ports());
     used.extend(collect_defined_singbox_lx_ports());
+    used.extend(collect_defined_hysteria2_ports());
     used.extend(collect_defined_wireproxy_ports());
     used.extend(collect_defined_tor_ports());
     used.extend(collect_defined_myproxy_ports());
@@ -405,6 +483,7 @@ pub fn suggest_port_for_new_profile(program: &str) -> Result<u16> {
     used.extend(collect_defined_mieru_ports());
 
     used.extend(collect_defined_tgwsproxy_ports());
+    used.extend(collect_defined_urnetwork_ports());
 
     let entries = collect_adjustable_ports().unwrap_or_default();
     let mut max_self: Option<u16> = None;
@@ -520,6 +599,25 @@ fn collect_defined_mieru_ports() -> BTreeSet<u16> {
                 }
             }
         }
+    }
+    used
+}
+
+fn collect_defined_urnetwork_ports() -> BTreeSet<u16> {
+    let mut used = BTreeSet::new();
+    if !crate::programs::urnetwork::is_installed() {
+        return used;
+    }
+    let ports = crate::programs::urnetwork::load_ports();
+    for p in [ports.proxy_port, ports.t2s_port] {
+        if p > 0 {
+            used.insert(p);
+        }
+    }
+    if let Some(port) = crate::programs::urnetwork::protected_status_port()
+        .or_else(|| crate::programs::urnetwork::load_setting().share_enabled.then(|| ports.status_port()).flatten())
+    {
+        used.insert(port);
     }
     used
 }

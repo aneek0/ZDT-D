@@ -68,6 +68,10 @@ android {
     targetSdk 36
     versionCode moduleVersionCode
     versionName moduleVersionName
+    buildConfigField 'String', 'DISTRIBUTION_MODE', '"bundled"'
+    buildConfigField 'boolean', 'IS_ROOT_BUILD', 'true'
+    buildConfigField 'boolean', 'IS_NON_ROOT_BUILD', 'false'
+    buildConfigField 'boolean', 'USES_ONLINE_MODULE', 'false'
   }
 
 

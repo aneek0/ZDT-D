@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -61,7 +62,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import com.android.zdtd.service.BuildConfig
 import com.android.zdtd.service.InstallConflictUi
+import com.android.zdtd.service.components.RootBinaryComponentCatalog
 import com.android.zdtd.service.R
 import com.android.zdtd.service.RootState
 import com.android.zdtd.service.SetupUiState
@@ -72,8 +75,8 @@ private const val REMOTE_SETUP_ENTRY_ENABLED = false
 
 
 private fun isArm64OnlySupported(): Boolean {
-  // Module binaries are built for arm64-v8a only.
-  return Build.SUPPORTED_ABIS.any { it == "arm64-v8a" }
+  // Module binaries are built for arm64-v8a and armeabi-v7a.
+  return Build.SUPPORTED_ABIS.any { it == "arm64-v8a" || it == "armeabi-v7a" }
 }
 
 private fun isModuleInstallOsSupported(): Boolean {
@@ -173,15 +176,17 @@ fun WelcomeScreen(
   featuresBodyRes: Int = R.string.setup_features_body,
   notesBodyRes: Int = R.string.setup_notes_body,
   requireArm64: Boolean = true,
+  warningTitleRes: Int? = null,
 ) {
   val architectureOk = remember(requireArm64) { !requireArm64 || isArm64OnlySupported() }
   val compact = rememberIsCompactWidth()
-  val tablet = rememberIsTabletLayout()
-  val shortSetupHeight = rememberIsShortHeight()
   val screenPadding = rememberAdaptiveScreenPadding()
+  val welcomeBody = stringResource(welcomeBodyRes)
+  val warningTitle = warningTitleRes?.let { stringResource(it) }
+  val heroBody = if (warningTitle == null) welcomeBody else null
 
   SetupScaffold { padding ->
-    Box(
+    BoxWithConstraints(
       modifier = Modifier
         .fillMaxSize()
         .padding(padding)
@@ -201,7 +206,8 @@ fun WelcomeScreen(
           ),
       )
 
-      if (tablet) {
+      val shortSetupHeight = maxHeight < 700.dp
+      if (useTwoPaneSetupLayout(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)) {
         Row(
           modifier = Modifier
             .align(Alignment.Center)
@@ -216,7 +222,7 @@ fun WelcomeScreen(
         ) {
           ModernSetupHeroCard(
             title = stringResource(R.string.setup_welcome_title),
-            body = stringResource(welcomeBodyRes),
+            body = heroBody,
             accent = MaterialTheme.colorScheme.primary,
             pose = SetupMascotPose.WELCOME,
             compact = false,
@@ -236,6 +242,14 @@ fun WelcomeScreen(
               accent = MaterialTheme.colorScheme.primary,
               modifier = Modifier.weight(1f),
             ) {
+              if (warningTitle != null) {
+                InstallerNoticeCard(
+                  title = warningTitle,
+                  text = welcomeBody,
+                  accent = MaterialTheme.colorScheme.tertiary,
+                  dense = true,
+                )
+              }
               ModernSetupInfoCard(
                 title = stringResource(R.string.app_name),
                 body = stringResource(featuresBodyRes),
@@ -277,9 +291,17 @@ fun WelcomeScreen(
             .verticalScroll(rememberScrollState()),
           verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+          if (warningTitle != null) {
+            InstallerNoticeCard(
+              title = warningTitle,
+              text = welcomeBody,
+              accent = MaterialTheme.colorScheme.tertiary,
+            )
+          }
+
           ModernSetupHeroCard(
             title = stringResource(R.string.setup_welcome_title),
-            body = stringResource(welcomeBodyRes),
+            body = heroBody,
             accent = MaterialTheme.colorScheme.primary,
             pose = SetupMascotPose.WELCOME,
             compact = compact,
@@ -329,15 +351,13 @@ fun WelcomeScreen(
 fun RootInfoScreen(rootState: RootState, onRequest: () -> Unit, onRemoteSetup: () -> Unit) {
   val arm64Ok = remember { isArm64OnlySupported() }
   val compact = rememberIsCompactWidth()
-  val tablet = rememberIsTabletLayout()
-  val shortSetupHeight = rememberIsShortHeight()
   val screenPadding = rememberAdaptiveScreenPadding()
   val rootDescription = stringResource(R.string.setup_root_body)
   val rootHeroBody = rootDescription.substringBefore("\n\n")
   val rootDetailsBody = rootDescription.substringAfter("\n\n", "")
 
   SetupScaffold { padding ->
-    Box(
+    BoxWithConstraints(
       modifier = Modifier
         .fillMaxSize()
         .padding(padding)
@@ -357,7 +377,8 @@ fun RootInfoScreen(rootState: RootState, onRequest: () -> Unit, onRemoteSetup: (
           ),
       )
 
-      if (tablet) {
+      val shortSetupHeight = maxHeight < 700.dp
+      if (useTwoPaneSetupLayout(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)) {
         Row(
           modifier = Modifier
             .align(Alignment.Center)
@@ -536,7 +557,7 @@ private enum class SetupMascotPose {
 @Composable
 private fun ModernSetupHeroCard(
   title: String,
-  body: String,
+  body: String?,
   accent: Color,
   pose: SetupMascotPose,
   compact: Boolean,
@@ -609,14 +630,16 @@ private fun ModernSetupHeroCard(
           maxLines = 2,
           overflow = TextOverflow.Ellipsis,
         )
-        Spacer(Modifier.height(8.dp))
-        Text(
-          text = body,
-          style = MaterialTheme.typography.bodyMedium,
-          color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
-          maxLines = if (compact) 5 else 6,
-          overflow = TextOverflow.Ellipsis,
-        )
+        if (body != null) {
+          Spacer(Modifier.height(8.dp))
+          Text(
+            text = body,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.72f),
+            maxLines = if (compact) 5 else 6,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
       }
 
       ZdtdSetupMascot(
@@ -689,8 +712,6 @@ private fun ModernSetupInfoCard(
           text = body,
           style = MaterialTheme.typography.bodyMedium,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
-          maxLines = if (dense) 6 else Int.MAX_VALUE,
-          overflow = TextOverflow.Ellipsis,
         )
       }
     }
@@ -819,16 +840,19 @@ fun InstallModuleScreen(
   onRefreshConflicts: () -> Unit,
   onToggleConflictRemove: (String, Boolean) -> Unit,
   onRefreshZygiskInstallMarker: () -> Unit,
+  onRefreshInstallComponents: () -> Unit,
+  onToggleInstallComponent: (String, Boolean) -> Unit,
   onToggleZygiskInstall: (Boolean) -> Unit,
   onConfirmZygiskInstall: () -> Unit,
   onDismissZygiskInstallConfirm: () -> Unit,
   onDismissZygiskInstallRecovery: () -> Unit,
   onDismissMetamoduleInstallBlocked: () -> Unit,
   onRetryInstallWithoutZygisk: () -> Unit,
+  onDownloadFullRootApk: () -> Unit,
+  onDismissOnlineModuleVersionMismatch: () -> Unit,
 ) {
   val arm64Ok = remember { isArm64OnlySupported() }
   val compact = rememberIsCompactWidth()
-  val tablet = rememberIsTabletLayout()
   val screenPadding = rememberAdaptiveScreenPadding()
   var showInstallLog by rememberSaveable(setup.installing, setup.installOk, setup.manualZipSaved) { mutableStateOf(false) }
   var showUnofficialAndroidWarning by rememberSaveable { mutableStateOf(false) }
@@ -863,6 +887,7 @@ fun InstallModuleScreen(
   LaunchedEffect(Unit) {
     onRefreshConflicts()
     onRefreshZygiskInstallMarker()
+    onRefreshInstallComponents()
   }
 
   if (arm64Ok && setup.showManualDialog) {
@@ -879,6 +904,27 @@ fun InstallModuleScreen(
       onConfirm = onManualConfirm,
       dismissButtonText = stringResource(R.string.common_cancel),
       onDismiss = onManualDismiss,
+    )
+  }
+
+  if (setup.showOnlineModuleVersionMismatchDialog) {
+    val downloadStatus = when {
+      setup.onlineModuleFullApkDownloading -> "\n\n" + stringResource(
+        R.string.prog_update_status_downloading_pct_fmt,
+        setup.onlineModuleFullApkDownloadPercent,
+      )
+      !setup.onlineModuleFullApkError.isNullOrBlank() -> "\n\n" + setup.onlineModuleFullApkError
+      else -> ""
+    }
+    SetupAlertDialog(
+      onDismissRequest = onDismissOnlineModuleVersionMismatch,
+      titleText = stringResource(R.string.setup_online_module_version_mismatch_title),
+      bodyText = setup.onlineModuleVersionMismatchText + downloadStatus,
+      confirmButtonText = stringResource(R.string.setup_online_module_download_full_apk),
+      onConfirm = onDownloadFullRootApk,
+      confirmEnabled = !setup.onlineModuleFullApkDownloading,
+      dismissButtonText = stringResource(R.string.common_cancel),
+      onDismiss = onDismissOnlineModuleVersionMismatch,
     )
   }
 
@@ -932,7 +978,7 @@ fun InstallModuleScreen(
   }
 
   SetupScaffold(title = stringResource(R.string.setup_install_title)) { padding ->
-    Box(
+    BoxWithConstraints(
       modifier = Modifier
         .fillMaxSize()
         .padding(padding)
@@ -952,7 +998,7 @@ fun InstallModuleScreen(
           ),
       )
 
-      if (tablet) {
+      if (useTwoPaneSetupLayout(maxWidth.value, maxHeight.value, LocalDensity.current.fontScale)) {
         TabletInstallLayout(
           setup = setup,
           visualState = visualState,
@@ -967,6 +1013,7 @@ fun InstallModuleScreen(
           onInstall = requestInstall,
           onReboot = onReboot,
           onToggleZygiskInstall = onToggleZygiskInstall,
+          onToggleInstallComponent = onToggleInstallComponent,
           onToggleConflictRemove = onToggleConflictRemove,
           onShowInstallLog = { showInstallLog = true },
           onToggleInstallLog = { showInstallLog = !showInstallLog },
@@ -1002,6 +1049,15 @@ fun InstallModuleScreen(
             enabled = setup.installZygiskRequested,
             onToggle = onToggleZygiskInstall,
           )
+
+          if (BuildConfig.USES_ONLINE_MODULE) {
+            OnlineComponentSelectionCard(
+              resolved = setup.installComponentsResolved,
+              selected = setup.installSelectedComponents,
+              retainUrnetwork = setup.retainUrnetworkOnInstall,
+              onToggle = onToggleInstallComponent,
+            )
+          }
 
           AnimatedVisibility(
             visible = setup.showKsuApatchZygiskWarning,
@@ -1118,6 +1174,7 @@ private fun TabletInstallLayout(
   onInstall: () -> Unit,
   onReboot: () -> Unit,
   onToggleZygiskInstall: (Boolean) -> Unit,
+  onToggleInstallComponent: (String, Boolean) -> Unit,
   onToggleConflictRemove: (String, Boolean) -> Unit,
   onShowInstallLog: () -> Unit,
   onToggleInstallLog: () -> Unit,
@@ -1199,6 +1256,16 @@ private fun TabletInstallLayout(
             onToggle = onToggleZygiskInstall,
             dense = true,
           )
+
+          if (BuildConfig.USES_ONLINE_MODULE) {
+            OnlineComponentSelectionCard(
+              resolved = setup.installComponentsResolved,
+              selected = setup.installSelectedComponents,
+              retainUrnetwork = setup.retainUrnetworkOnInstall,
+              onToggle = onToggleInstallComponent,
+              dense = true,
+            )
+          }
 
           if (setup.showKsuApatchZygiskWarning) {
             InstallerNoticeCard(
@@ -1326,6 +1393,7 @@ private fun TabletSetupPanel(
             ),
           ),
         )
+        .verticalScroll(rememberScrollState())
         .padding(12.dp),
       verticalArrangement = Arrangement.spacedBy(9.dp),
     ) {
@@ -2247,13 +2315,31 @@ private fun CooldownRebootButton(
   activeKey: Any?,
   onReboot: () -> Unit,
   modifier: Modifier = Modifier,
+  seconds: Int = 10,
 ) {
+  var remaining by remember(activeKey) { mutableStateOf(seconds) }
+  LaunchedEffect(activeKey) {
+    remaining = seconds
+    while (remaining > 0) {
+      delay(1000)
+      remaining -= 1
+    }
+  }
+  val enabled = remaining <= 0
+  val alpha by animateFloatAsState(
+    targetValue = if (enabled) 1f else 0.58f,
+    animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+    label = "reboot_button_cooldown_alpha",
+  )
   Button(
     onClick = onReboot,
-    enabled = true,
-    modifier = modifier,
+    enabled = enabled,
+    modifier = modifier.graphicsLayer { this.alpha = alpha },
   ) {
-    Text(stringResource(R.string.common_reboot))
+    Text(
+      if (enabled) stringResource(R.string.common_reboot)
+      else stringResource(R.string.common_reboot_wait_fmt, remaining),
+    )
   }
 }
 
@@ -2304,6 +2390,143 @@ private fun KsuApatchZygiskWarningCard() {
         )
       }
     }
+  }
+}
+
+@Composable
+private fun OnlineComponentSelectionCard(
+  resolved: Boolean,
+  selected: Set<String>,
+  retainUrnetwork: Boolean,
+  onToggle: (String, Boolean) -> Unit,
+  dense: Boolean = false,
+) {
+  var showDialog by rememberSaveable { mutableStateOf(false) }
+  val isRussian = rememberIsRussianAppLanguage()
+  val urnetwork = RootBinaryComponentCatalog.urnetwork
+  val all = RootBinaryComponentCatalog.moduleComponents.filter { spec ->
+    spec != urnetwork || (!isRussian && spec.supportsDevice())
+  }
+  // sing-box-lx and tg-ws-proxy are optional too. They have dedicated installers,
+  // so they are not in the generic catalog, but they still must be selectable
+  // when the module is installed (customize.sh honours their component ids).
+  val extras = listOf(
+    "sing-box-lx" to stringResource(R.string.sing_box_lx_title),
+    "tgwsproxy" to stringResource(R.string.tg_ws_proxy_title),
+  )
+  val selectable = all.map { it.id to it.displayName } + extras
+  val selectedCount = selected.intersect(selectable.map { it.first }.toSet()).size
+  val accent = MaterialTheme.colorScheme.secondary
+
+  Surface(
+    modifier = Modifier.fillMaxWidth(),
+    shape = RoundedCornerShape(20.dp),
+    color = MaterialTheme.colorScheme.surface.copy(alpha = if (setupIsLightTheme()) 0.90f else 0.62f),
+    border = BorderStroke(1.dp, accent.copy(alpha = 0.24f)),
+    tonalElevation = 0.dp,
+    shadowElevation = 0.dp,
+  ) {
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = if (dense) 10.dp else 12.dp, vertical = if (dense) 8.dp else 10.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(if (dense) 8.dp else 10.dp),
+    ) {
+      Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = accent.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.24f)),
+      ) {
+        Icon(
+          imageVector = Icons.Filled.SystemUpdateAlt,
+          contentDescription = null,
+          tint = accent,
+          modifier = Modifier.padding(if (dense) 7.dp else 9.dp).size(if (dense) 18.dp else 20.dp),
+        )
+      }
+      Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+          text = stringResource(R.string.setup_components_title),
+          style = MaterialTheme.typography.bodyMedium,
+          fontWeight = FontWeight.Bold,
+        )
+        Text(
+          text = if (resolved) {
+            stringResource(R.string.setup_components_selected_fmt, selectedCount, selectable.size)
+          } else {
+            stringResource(R.string.common_loading)
+          },
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.64f),
+        )
+      }
+      OutlinedButton(
+        onClick = { showDialog = true },
+        enabled = resolved,
+        shape = RoundedCornerShape(14.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+      ) {
+        Text(stringResource(R.string.setup_components_configure))
+      }
+    }
+  }
+
+  if (showDialog) {
+    AlertDialog(
+      onDismissRequest = { showDialog = false },
+      title = { Text(stringResource(R.string.setup_components_dialog_title)) },
+      text = {
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(max = 440.dp)
+            .verticalScroll(rememberScrollState()),
+          verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Text(
+            text = stringResource(R.string.setup_components_dialog_body),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.70f),
+            modifier = Modifier.padding(bottom = 6.dp),
+          )
+          selectable.forEach { (componentId, label) ->
+            val checked = componentId in selected
+            Surface(
+              modifier = Modifier.fillMaxWidth(),
+              shape = RoundedCornerShape(14.dp),
+              color = MaterialTheme.colorScheme.surfaceContainerLow,
+              border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.16f)),
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+              ) {
+                Checkbox(
+                  checked = checked,
+                  enabled = componentId != urnetwork.id || !retainUrnetwork,
+                  onCheckedChange = { value -> onToggle(componentId, value) },
+                )
+                Text(
+                  text = label,
+                  modifier = Modifier.weight(1f),
+                  style = MaterialTheme.typography.bodyMedium,
+                  fontWeight = if (checked) FontWeight.SemiBold else FontWeight.Normal,
+                )
+              }
+            }
+          }
+        }
+      },
+      confirmButton = {
+        TextButton(onClick = { showDialog = false }) {
+          Text(stringResource(R.string.common_close))
+        }
+      },
+    )
   }
 }
 

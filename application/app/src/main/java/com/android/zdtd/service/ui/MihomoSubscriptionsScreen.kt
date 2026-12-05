@@ -53,6 +53,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -67,7 +68,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.android.zdtd.service.R
 import com.android.zdtd.service.ZdtdActions
-import kotlinx.coroutines.delay
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -302,6 +303,24 @@ internal suspend fun loadMihomoSubscriptionItems(actions: ZdtdActions): List<Mih
     }
   }
 
+@Composable
+private fun ObserveMihomoSubscriptionRefresh(
+  refreshing: Boolean,
+  actions: ZdtdActions,
+  onLoaded: (List<MihomoSubscriptionItemUi>) -> Unit,
+) {
+  val lifecycle = LocalLifecycleOwner.current.lifecycle
+  val acceptItems by rememberUpdatedState(onLoaded)
+  LaunchedEffect(lifecycle, refreshing, actions) {
+    if (!refreshing) return@LaunchedEffect
+    lifecycle.pollUntilCompleteWhileStarted(1_000L) {
+      val loaded = loadMihomoSubscriptionItems(actions) ?: return@pollUntilCompleteWhileStarted false
+      acceptItems(loaded)
+      loaded.any { it.refreshing }
+    }
+  }
+}
+
 private suspend fun loadMihomoSubscriptionDraft(actions: ZdtdActions, id: String): MihomoSubscriptionDraft? =
   suspendCancellableCoroutine { cont ->
     actions.loadJsonData("/api/subscriptions/${URLEncoder.encode(id, "UTF-8")}") { obj ->
@@ -404,6 +423,7 @@ fun SubscriptionsScreen(
   var deleting by remember { mutableStateOf<MihomoSubscriptionItemUi?>(null) }
   var busyId by remember { mutableStateOf<String?>(null) }
   var nodesFor by remember { mutableStateOf<MihomoSubscriptionItemUi?>(null) }
+  val nodeRequests = remember { SubscriptionNodesRequests() }
   var nodesData by remember { mutableStateOf(SubscriptionNodesUi()) }
   var nodesLoading by remember { mutableStateOf(false) }
   var importDraft by remember { mutableStateOf<SubscriptionImportDraft?>(null) }
@@ -428,23 +448,19 @@ fun SubscriptionsScreen(
   }
 
   LaunchedEffect(Unit) { reload() }
-  LaunchedEffect(items.any { it.refreshing }) {
-    if (items.any { it.refreshing }) {
-      while (true) {
-        delay(1000)
-        val loaded = loadMihomoSubscriptionItems(actions) ?: break
-        items = loaded
-        if (loaded.none { it.refreshing }) break
-      }
-    }
-  }
+  ObserveMihomoSubscriptionRefresh(items.any { it.refreshing }, actions) { items = it }
 
   fun openNodes(item: MihomoSubscriptionItemUi) {
+    val request = nodeRequests.begin()
     nodesFor = item
+    nodesData = SubscriptionNodesUi()
     nodesLoading = true
     scope.launch {
-      nodesData = loadSubscriptionNodes(actions, item.id) ?: SubscriptionNodesUi()
-      nodesLoading = false
+      val loaded = loadSubscriptionNodes(actions, item.id)
+      if (nodeRequests.accepts(request)) {
+        nodesData = loaded ?: SubscriptionNodesUi()
+        nodesLoading = false
+      }
     }
   }
 
@@ -633,14 +649,24 @@ fun SubscriptionsScreen(
       subscription = subscription,
       data = nodesData,
       loading = nodesLoading,
-      onDismiss = { if (!importSaving) nodesFor = null },
+      onDismiss = {
+        if (!importSaving) {
+          nodeRequests.dismiss()
+          nodesFor = null
+        }
+      },
       singBoxLxInstalled = singBoxLxInstalled,
       onImport = { node, target -> beginImport(subscription.id, node, target) },
       onBulkImport = { target -> beginBulkImport(subscription.id, nodesData, target) },
       onCopy = { node -> openNodeConfig(subscription, node) },
       onDetach = { link ->
         actions.deleteJsonPath("/api/subscription-links/${URLEncoder.encode(link.id, "UTF-8")}") { ok ->
-          if (ok) openNodes(subscription) else snack(context.getString(R.string.subscription_detach_failed))
+          if (ok) {
+            // A delayed detach response must not reopen a closed or different dialog.
+            nodesFor?.takeIf { it.id == subscription.id }?.let(::openNodes)
+          } else {
+            snack(context.getString(R.string.subscription_detach_failed))
+          }
         }
       },
     )
@@ -1821,16 +1847,7 @@ internal fun MihomoProfileSubscriptionsTab(
     }
   }
   LaunchedEffect(Unit) { reload() }
-  LaunchedEffect(items.any { it.refreshing }) {
-    if (items.any { it.refreshing }) {
-      while (true) {
-        delay(1000)
-        val loaded = loadMihomoSubscriptionItems(actions) ?: break
-        items = loaded
-        if (loaded.none { it.refreshing }) break
-      }
-    }
-  }
+  ObserveMihomoSubscriptionRefresh(items.any { it.refreshing }, actions) { items = it }
 
   Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
     MihomoSectionCard(

@@ -51,16 +51,6 @@ object ToolReleaseCatalog {
 
   val specs: List<ToolReleaseSpec> = listOf(
     ToolReleaseSpec(
-      componentId = "nfqws",
-      installName = "nfqws",
-      repo = "bol-van/zapret",
-      assetRegexArm64 = "^zapret-v($NUM)\\.zip$",
-      assetRegexArm32 = "^zapret-v($NUM)\\.zip$",
-      archiveKind = ToolArchiveKind.ZIP,
-      binaryPathArm64 = "zapret-v{V}/binaries/android-arm64/nfqws",
-      binaryPathArm32 = "zapret-v{V}/binaries/android-arm/nfqws",
-    ),
-    ToolReleaseSpec(
       componentId = "nfqws2",
       installName = "nfqws2",
       repo = "bol-van/zapret2",

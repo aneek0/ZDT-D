@@ -18,7 +18,9 @@ enum class VpsServiceKind(val wireId: String) {
   DNSCRYPT("dnscrypt"),
   OPENVPN("openvpn"),
   XRAY("xray"),
-  WIREPROXY("wireproxy");
+  HYSTERIA2("hysteria2"),
+  WIREPROXY("wireproxy"),
+  URNETWORK("urnetwork");
 
   companion object {
     fun fromWireId(value: String): VpsServiceKind? = entries.firstOrNull { it.wireId == value }
@@ -170,4 +172,59 @@ data class VpsOperationState(
   val rolledBack: Boolean = false,
   val startedAt: Long = 0L,
   val finishedAt: Long = 0L,
+)
+
+data class VpsUrnetworkExitInfo(
+  val connected: Boolean,
+  val ip: String = "",
+  val country: String = "",
+  val countryCode: String = "",
+)
+
+data class VpsUrnetworkLocationOption(
+  val id: String,
+  val name: String,
+  val countryCode: String = "",
+  val providerCount: Int = 0,
+)
+
+data class VpsUrnetworkProviderOption(
+  val id: String,
+  val name: String = "",
+  val country: String = "",
+)
+
+data class VpsUrnetworkSettings(
+  val share: Boolean = false,
+  val routing: Boolean = false,
+  val country: String = "Germany",
+  val region: String = "",
+  val city: String = "",
+  val providerId: String = "",
+  val socksAddr: String = "127.0.0.1:9999",
+  val maxMemory: String = "512mib",
+  val noPortMapping: Boolean = true,
+  val apiUrl: String = "https://api.bringyour.com",
+  val platformUrl: String = "wss://connect.bringyour.com",
+  val apiHosts: String = "api.bringyour.com connect.bringyour.com whodis.bringyour.com extender.bringyour.com api.urnetwork.com connect.urnetwork.com exchange.urnetwork.com",
+)
+
+enum class VpsUrnetworkSetupStep { NONE, EMAIL, CODE, SETTINGS, SHARE, INSTALL, ROUTING, DONE }
+
+data class UrnetworkSetupUiState(
+  val step: VpsUrnetworkSetupStep = VpsUrnetworkSetupStep.NONE,
+  val serverId: String? = null,
+  val email: String = "",
+  val code: String = "",
+  val jwt: String = "",
+  val share: Boolean = false,
+  val busy: Boolean = false,
+  val error: String? = null,
+  val info: String? = null,
+  val exitInfo: VpsUrnetworkExitInfo? = null,
+  val settings: VpsUrnetworkSettings = VpsUrnetworkSettings(),
+  val locations: List<VpsUrnetworkLocationOption> = emptyList(),
+  val providers: List<VpsUrnetworkProviderOption> = emptyList(),
+  val pickerLoading: Boolean = false,
+  val pickerError: String? = null,
 )

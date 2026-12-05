@@ -1,5 +1,6 @@
 mod cli;
 mod coord;
+mod upstream;
 mod peer;
 mod socks5;
 mod transparent;
@@ -10,6 +11,8 @@ mod web;
 mod sniff;
 mod api_runtime;
 mod net_utils;
+#[cfg(test)]
+mod test_support;
 
 use anyhow::{anyhow, Context, Result};
 use cli::{Args, PriorityZeroMode};
@@ -548,9 +551,6 @@ async fn proxy_tcp(
     cancel: tokio_util::sync::CancellationToken,
     ingress: stats::Ingress,
 ) -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::time::Instant;
-
     state.conns.set_mode(cid, "pending");
 
     // Determine target. Non-root mode is deliberately strict: the listener is
@@ -684,7 +684,15 @@ async fn proxy_tcp(
     }
 
     
-    let priority_zero_mode = state.args.priority_zero_mode();
+    // An explicit proxy rule must not become a direct TCP connection just
+    // because a new upstream protocol failed its CONNECT or health check.
+    let priority_zero_mode = if !state.args.upstream_supports_udp()
+        && matches!(action, Some(rules::Action::Socks | rules::Action::Wait))
+    {
+        PriorityZeroMode::BlockDirectFallback
+    } else {
+        state.args.priority_zero_mode()
+    };
 
     // Enforce: when there is at least one GREEN backend, do NOT allow direct connections.
     // Only bypass the proxy when no GREEN backends are available.
@@ -757,7 +765,7 @@ async fn proxy_tcp(
             s
         } else {
             state.stats.inc_policy_drop();
-            return Err(anyhow::anyhow!("priority mode blocks direct fallback and no GREEN SOCKS5 backends are available"));
+            return Err(anyhow::anyhow!("no GREEN proxy backends are available and direct fallback is disabled"));
         }
     } else if use_direct || !socks_available {
         let refreshed = stats::wait_for_backend_recovery(state.clone(), Duration::from_millis(1200)).await;
@@ -821,9 +829,40 @@ async fn proxy_tcp(
         let _ = state.events.send(stats::Event::conn_target(cid, target_host.clone(), target_port, chosen_mode.to_string()));
     }
 
-    // Proxy with simple throttling on downstream (upstream->client)
+    match upstream {
+        upstream::UpstreamStream::Tcp(stream) => {
+            let (ur, uw) = stream.into_split();
+            relay_tcp(client, ur, uw, cid, state, cancel, ingress, chosen_backend, chosen_mode, false).await
+        }
+        tunnel => {
+            let (ur, uw) = tokio::io::split(tunnel);
+            relay_tcp(client, ur, uw, cid, state, cancel, ingress, chosen_backend, chosen_mode, true).await
+        }
+    }
+}
+
+async fn relay_tcp<R, W>(
+    client: tokio::net::TcpStream,
+    mut ur: R,
+    mut uw: W,
+    cid: u64,
+    state: AppState,
+    cancel: tokio_util::sync::CancellationToken,
+    ingress: stats::Ingress,
+    chosen_backend: Option<SocketAddr>,
+    chosen_mode: &str,
+    tunneled: bool,
+) -> Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::Instant;
+
+    // Keep native owned halves for SOCKS5 and DIRECT. HTTP wrappers need
+    // their own flush, shutdown and cancellation behavior.
     let (mut cr, mut cw) = client.into_split();
-    let (mut ur, mut uw) = upstream.into_split();
     let buf_sz = state.args.buffer_size as usize;
 
     // download limit is runtime-adjustable via web UI (0 = unlimited)
@@ -836,7 +875,10 @@ async fn proxy_tcp(
 
     let st1 = state.clone();
     let be1 = chosen_backend;
-    let c1 = cancel.clone();
+    // On a relay error wake the other direction even if it is blocked in read
+    // and idle timeout is disabled. A normal FIN is only a half-close.
+    let relay_cancel = if tunneled { cancel.child_token() } else { cancel };
+    let c1 = relay_cancel.clone();
     let upload = async move {
         // client -> upstream (upload)
         let mut buf = vec![0u8; buf_sz];
@@ -846,34 +888,41 @@ async fn proxy_tcp(
         let conn_flush_interval = conn_stats_flush_interval();
         let mut conn_last_flush = Instant::now();
         let mut idle_sleep = idle.map(|d| Box::pin(tokio::time::sleep(d)));
-        loop {
+        let client_finished = loop {
             let n = if idle.is_some() {
                 let sleep = idle_sleep.as_mut().expect("idle sleep present");
                 tokio::select! {
-                    _ = c1.cancelled() => break,
-                    _ = sleep.as_mut() => break,
+                    _ = c1.cancelled() => break false,
+                    _ = sleep.as_mut() => break false,
                     res = cr.read(&mut buf) => res.context("proxy client read failed")?,
                 }
             } else {
                 tokio::select! {
-                    _ = c1.cancelled() => break,
+                    _ = c1.cancelled() => break false,
                     res = cr.read(&mut buf) => res.context("proxy client read failed")?,
                 }
             };
-            if n == 0 { break; }
+            if n == 0 { break true; }
 
+            let write = async {
+                uw.write_all(&buf[..n]).await?;
+                // HTTPS can buffer encrypted bytes until flushed; the target
+                // may be waiting for this chunk before sending its response.
+                if tunneled { uw.flush().await?; }
+                Ok::<_, std::io::Error>(())
+            };
             if let Some(idle_d) = idle {
                 let sleep = idle_sleep.as_mut().expect("idle sleep present");
                 tokio::select! {
-                    _ = c1.cancelled() => break,
-                    _ = sleep.as_mut() => break,
-                    res = uw.write_all(&buf[..n]) => res.context("proxy upstream write failed")?,
+                    _ = c1.cancelled() => break false,
+                    _ = sleep.as_mut() => break false,
+                    res = write => res.context("proxy upstream write failed")?,
                 }
                 sleep.as_mut().reset(tokio::time::Instant::now() + idle_d);
             } else {
                 tokio::select! {
-                    _ = c1.cancelled() => break,
-                    res = uw.write_all(&buf[..n]) => res.context("proxy upstream write failed")?,
+                    _ = c1.cancelled() => break false,
+                    res = write => res.context("proxy upstream write failed")?,
                 }
             }
 
@@ -892,7 +941,7 @@ async fn proxy_tcp(
                     be_acc = 0;
                 }
             }
-        }
+        };
         if conn_acc > 0 {
             st1.conns.add_bytes_up(cid, conn_acc);
         }
@@ -901,13 +950,35 @@ async fn proxy_tcp(
                 st1.backends.lock().add_bytes(b, be_acc);
             }
         }
-        let _ = uw.shutdown().await;
+        if !tunneled {
+            let _ = uw.shutdown().await;
+        } else {
+            // HTTP/3 shutdown waits for the final bytes and FIN. A cancelled
+            // or idle tunnel must not keep holding the connection slot.
+            let shutdown = if let Some(sleep) = idle_sleep.as_mut() {
+                tokio::select! {
+                    biased;
+                    result = uw.shutdown() => result,
+                    _ = c1.cancelled() => Ok(()),
+                    _ = sleep.as_mut() => Ok(()),
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    result = uw.shutdown() => result,
+                    _ = c1.cancelled() => Ok(()),
+                }
+            };
+            if client_finished {
+                shutdown.context("proxy upstream shutdown failed")?;
+            }
+        }
         anyhow::Ok(())
     };
 
     let st2 = state.clone();
     let be2 = chosen_backend;
-    let c2 = cancel.clone();
+    let c2 = relay_cancel.clone();
     let download = async move {
         // upstream -> client (download)
         let mut buf = vec![0u8; buf_sz];
@@ -1001,7 +1072,14 @@ async fn proxy_tcp(
         anyhow::Ok(())
     };
 
-    let (upload_res, download_res) = tokio::join!(upload, download);
+    let (upload_res, download_res) = if tunneled {
+        tokio::join!(
+            cancel_relay_on_error(upload, &relay_cancel),
+            cancel_relay_on_error(download, &relay_cancel),
+        )
+    } else {
+        tokio::join!(upload, download)
+    };
     let mut first_error: Option<anyhow::Error> = None;
     let mut suspect_reason: Option<String> = None;
 
@@ -1043,6 +1121,17 @@ async fn proxy_tcp(
     }
 
     Ok(())
+}
+
+async fn cancel_relay_on_error(
+    direction: impl std::future::Future<Output = Result<()>>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let result = direction.await;
+    if result.is_err() {
+        cancel.cancel();
+    }
+    result
 }
 
 #[derive(Clone, Debug)]
@@ -1275,14 +1364,29 @@ pub(crate) async fn write_socks5_inbound_bound_reply(
         .context("write SOCKS5 inbound reply")
 }
 
-async fn connect_direct(target: &stats::Target, timeout_s: u32) -> Result<tokio::net::TcpStream> {
+async fn connect_direct(target: &stats::Target, timeout_s: u32) -> Result<upstream::UpstreamStream> {
     let timeout = Duration::from_secs(timeout_s as u64);
     let addr = target.resolve_socket_addr().await?;
     let s = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
         .await
         .context("direct connect timeout")?
         .context("direct connect failed")?;
-    Ok(s)
+    Ok(upstream::UpstreamStream::Tcp(s))
+}
+
+/// Only an explicitly selected alternative needs a transport configuration.
+/// The default (and explicit SOCKS5) uses the original SOCKS5 runtime.
+fn upstream_config(args: &Args, auth: Option<&(String, String)>) -> Option<upstream::UpstreamConfig> {
+    let protocol = args.upstream_protocol();
+    if protocol == upstream::ProxyProtocol::Socks5 {
+        return None;
+    }
+    Some(upstream::UpstreamConfig {
+        protocol,
+        username: auth.map(|(u, _)| u.clone()),
+        password: auth.map(|(_, p)| p.clone()),
+        tls_server_name: args.proxy_tls_name.clone(),
+    })
 }
 
 async fn ensure_direct_path_ready(state: &AppState, wait: Duration) -> bool {
@@ -1409,6 +1513,7 @@ fn is_proxy_backend_suspect_error(err: &str) -> bool {
     // probe remains the source of truth for Green/Yellow/Red.
     e.contains("proxy upstream read failed")
         || e.contains("proxy upstream write failed")
+        || e.contains("proxy upstream shutdown failed")
 }
 
 async fn connect_socks(
@@ -1416,7 +1521,7 @@ async fn connect_socks(
     _observed_domain: Option<&str>,
     state: AppState,
     cid: u64,
-) -> Result<(tokio::net::TcpStream, SocketAddr)> {
+) -> Result<(upstream::UpstreamStream, SocketAddr)> {
     let timeout = Duration::from_secs(state.args.connect_timeout as u64);
 
     let setup_now = state.conns.count_modes(&["pending", "wait_backend", "socks_connecting"]);
@@ -1425,10 +1530,7 @@ async fn connect_socks(
         return Err(anyhow::anyhow!("local socks setup saturated ({}/{})", setup_now, setup_limit));
     }
 
-    let global_auth = match (state.args.socks_user.clone(), state.args.socks_pass.clone()) {
-        (Some(u), Some(p)) => Some((u, p)),
-        _ => None,
-    };
+    let global_auth = state.args.backend_auth();
 
     // Transport target is authoritative. In transparent mode SockAddr comes
     // from SO_ORIGINAL_DST/TPROXY and must never be replaced by sniffed SNI/Host:
@@ -1442,36 +1544,42 @@ async fn connect_socks(
     let inflight_limit = per_backend_connect_limit(&state);
 
     for _ in 0..max_tries {
-        let (backend_idx, backend, auth) = {
+        let (backend, auth) = {
             let mut b = state.backends.lock();
-            b.select_rr_with_auth(global_auth.as_ref()).context("no GREEN SOCKS5 backends")?
+            let (idx, backend, auth) = b.select_rr_with_auth(global_auth.as_ref()).context("no GREEN proxy backends")?;
+            if !tried.insert(backend) || !b.try_acquire_connect_slot(idx, inflight_limit) {
+                continue;
+            }
+            (backend, auth)
         };
-
-        if !tried.insert(backend) {
-            continue;
-        }
-
-        let acquired = {
-            let mut b = state.backends.lock();
-            b.try_acquire_connect_slot(backend_idx, inflight_limit)
-        };
-        if !acquired {
-            continue;
-        }
 
         state.conns.set_mode(cid, "socks_connecting");
         state.conns.set_backend(cid, Some(backend));
 
-        let wrapper = state.wrapped_socks_addr;
-        let wrapper_auth = state.args.wrapped_socks_auth();
-        let attempt = if let Some(wrapper) = wrapper {
-            socks5::connect_via_socks5_wrapped(wrapper, backend, taddr.clone(), wrapper_auth, auth, timeout).await
+        let cfg = upstream_config(&state.args, auth.as_ref());
+        let attempt = if let Some(cfg) = cfg.as_ref() {
+            upstream::connect_upstream(
+                backend,
+                taddr.clone(),
+                cfg,
+                timeout,
+                crate::coord::DialPurpose::ForegroundTraffic,
+            )
+            .await
+        } else if let Some(wrapper) = state.wrapped_socks_addr {
+            socks5::connect_via_socks5_wrapped(wrapper, backend, taddr.clone(), state.args.wrapped_socks_auth(), auth, timeout)
+                .await
+                .map(upstream::UpstreamStream::Tcp)
         } else {
-            socks5::connect_via_socks5(backend, taddr.clone(), auth, timeout).await
+            socks5::connect_via_socks5(backend, taddr.clone(), auth, timeout)
+                .await
+                .map(upstream::UpstreamStream::Tcp)
         };
         {
             let mut b = state.backends.lock();
-            b.release_connect_slot(backend_idx);
+            if let Some(idx) = b.index_for_addr(backend) {
+                b.release_connect_slot(idx);
+            }
         }
 
         match attempt {
@@ -1483,7 +1591,12 @@ async fn connect_socks(
             Err(e) => {
                 state.stats.inc_socks_fail();
                 let err_text = format!("{:#}", e);
-                if is_backend_runtime_failure(&err_text) {
+                let backend_failure = if cfg.is_some() {
+                    e.is::<upstream::BackendFailure>()
+                } else {
+                    is_backend_runtime_failure(&err_text)
+                };
+                if backend_failure {
                     let mut b = state.backends.lock();
                     let before_state = b.raw_state_for_addr(backend);
                     if before_state == Some(stats::BackendState::Green) {
@@ -1517,7 +1630,7 @@ async fn connect_socks(
                     }
                 } else {
                     tracing::debug!(
-                        "backend {} target-level SOCKS failure for cid {} ignored for health: {}",
+                        "backend {} target-level proxy failure for cid {} ignored for health: {}",
                         backend,
                         cid,
                         err_text

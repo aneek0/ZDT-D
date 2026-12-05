@@ -248,6 +248,16 @@ pub(in crate::api) fn singbox_raw_mode_is_vpn(mode: &str) -> bool {
     )
 }
 
+pub(in crate::api) fn hysteria2_raw_mode_is_vpn(mode: &str) -> bool {
+    matches!(mode, "vpn" | "tun2proxy" | "tun2socks")
+}
+
+pub(in crate::api) fn next_free_port_simple(start: u16, used: &BTreeSet<u16>) -> u16 {
+    let mut p = start;
+    while used.contains(&p) && p < u16::MAX { p = p.saturating_add(1); }
+    p
+}
+
 /// Where a per-server port comes from when scanning a program's existing profile ports.
 #[derive(Clone, Copy)]
 pub(in crate::api) enum ServerPortSource {
@@ -746,6 +756,130 @@ pub(in crate::api) fn ensure_wireproxy_profile_layout(profile: &str) -> Result<(
     Ok(())
 }
 
+pub(in crate::api) fn hysteria2_active_path() -> PathBuf { crate::programs::hysteria2::active_path() }
+pub(in crate::api) fn hysteria2_profiles_root() -> PathBuf { crate::programs::hysteria2::profiles_root() }
+pub(in crate::api) fn hysteria2_deleted_root() -> PathBuf { program_root("hysteria2").join(".deleted") }
+pub(in crate::api) fn hysteria2_deleted_profiles_root() -> PathBuf { hysteria2_deleted_root().join("profiles") }
+pub(in crate::api) fn hysteria2_deleted_servers_root(profile: &str) -> PathBuf { hysteria2_deleted_root().join("servers").join(profile) }
+pub(in crate::api) fn hysteria2_profile_root(profile: &str) -> PathBuf { crate::programs::hysteria2::profile_root(profile) }
+pub(in crate::api) fn hysteria2_server_root(profile: &str, server: &str) -> PathBuf { crate::programs::hysteria2::server_root(profile, server) }
+
+pub(in crate::api) fn default_hysteria2_profile_setting_value(t2s_port: u16, t2s_web_port: u16) -> serde_json::Value {
+    json!({"mode":"t2s","t2s_port":t2s_port,"t2s_web_port":t2s_web_port,"tun":"hytun0","dns":["8.8.8.8"],"tun2socks_loglevel":"info","proto_mode":"tcp_udp"})
+}
+pub(in crate::api) fn default_hysteria2_server_setting_value(port: u16) -> serde_json::Value {
+    json!({"enabled": false, "socks5_port": port, "log_level": "info"})
+}
+pub(in crate::api) fn normalize_hysteria2_log_level(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "trace" => "trace",
+        "debug" => "debug",
+        "info" => "info",
+        "warn" => "warn",
+        "error" => "error",
+        "silent" => "silent",
+        _ => "info",
+    }
+}
+pub(in crate::api) fn ensure_hysteria2_profile_layout(profile: &str) -> Result<()> { crate::programs::hysteria2::ensure_profile_layout(profile) }
+pub(in crate::api) fn hysteria2_profile_mode_is_vpn(profile: &str) -> bool {
+    let p = hysteria2_profile_root(profile).join("setting.json");
+    let v: serde_json::Value = read_json(&p).unwrap_or_else(|_| default_hysteria2_profile_setting_value(12590, 8059));
+    crate::programs::hysteria2::normalize_setting_value(v).map(|s| s.mode.is_vpn()).unwrap_or(false)
+}
+pub(in crate::api) fn collect_existing_hysteria2_ports() -> BTreeSet<u16> {
+    ProfilePortScan {
+        profiles_root: hysteria2_profiles_root(),
+        mode_is_vpn: Some(hysteria2_raw_mode_is_vpn),
+        // Kept as before: this variant did not filter '.'-prefixed directories.
+        skip_hidden: false,
+        server_port: ServerPortSource::SettingKey("socks5_port"),
+        exclude_profile: None,
+        exclude_server: None,
+    }
+    .collect()
+}
+
+pub(in crate::api) fn collect_existing_hysteria2_ports_excluding(current_profile: Option<&str>, current_server: Option<&str>) -> BTreeSet<u16> {
+    ProfilePortScan {
+        profiles_root: hysteria2_profiles_root(),
+        mode_is_vpn: Some(hysteria2_raw_mode_is_vpn),
+        skip_hidden: true,
+        server_port: ServerPortSource::SettingKey("socks5_port"),
+        exclude_profile: current_profile.map(|s| s.to_string()),
+        exclude_server: current_server.map(|s| s.to_string()),
+    }
+    .collect()
+}
+
+pub(in crate::api) fn ensure_hysteria2_port_free(port: u16, current_profile: Option<&str>, current_server: Option<&str>, label: &str) -> Result<()> {
+    if port == 0 { anyhow::bail!("invalid port"); }
+    let mut used = crate::programs::ports::collect_used_ports_for_conflict_check_excluding_hysteria2().unwrap_or_default();
+    used.extend(collect_existing_hysteria2_ports_excluding(current_profile, current_server));
+    if used.contains(&port) {
+        anyhow::bail!("hysteria2_port_conflict: {label} port {port} уже занят");
+    }
+    Ok(())
+}
+
+pub(in crate::api) fn hysteria2_enabled_server_count(profile: &str) -> Result<usize> {
+    let mut count = 0usize;
+    for name in hysteria2_server_names(profile)? {
+        let v: serde_json::Value = read_json(&hysteria2_server_root(profile, &name).join("setting.json")).unwrap_or_else(|_| default_hysteria2_server_setting_value(11590));
+        if crate::common::fs::json::json_enabled(v.get("enabled")) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+pub(in crate::api) fn suggest_hysteria2_profile_ports() -> Result<(u16, u16)> {
+    let mut used = crate::programs::ports::collect_used_ports_for_conflict_check_excluding_hysteria2().unwrap_or_default();
+    used.extend(collect_existing_hysteria2_ports());
+    let t2s = next_free_port_simple(12590, &used); used.insert(t2s);
+    let web = next_free_port_simple(8059, &used);
+    Ok((t2s, web))
+}
+pub(in crate::api) fn suggest_hysteria2_server_port() -> Result<u16> {
+    let mut used = crate::programs::ports::collect_used_ports_for_conflict_check_excluding_hysteria2().unwrap_or_default();
+    used.extend(collect_existing_hysteria2_ports());
+    Ok(next_free_port_simple(11590, &used))
+}
+pub(in crate::api) fn create_hysteria2_profile_named(requested: &str) -> Result<String> {
+    let name = requested.trim(); crate::programs::hysteria2::ensure_valid_profile_name(name)?; crate::programs::hysteria2::ensure_root_layout()?;
+    let p = hysteria2_active_path(); let mut active: ProfilesActive = read_json(&p).unwrap_or_default();
+    if active.profiles.contains_key(name) { anyhow::bail!("profile already exists"); }
+    active.profiles.insert(name.to_string(), ProfileState { enabled: false }); write_json_pretty(&p, &active)?; ensure_hysteria2_profile_layout(name)?;
+    let (a,b)=suggest_hysteria2_profile_ports()?; write_json_pretty(&hysteria2_profile_root(name).join("setting.json"), &default_hysteria2_profile_setting_value(a,b))?;
+    Ok(name.to_string())
+}
+pub(in crate::api) fn create_hysteria2_profile_next() -> Result<String> { let active: ProfilesActive = read_json(&hysteria2_active_path()).unwrap_or_default(); for i in 1..1000 { let n=i.to_string(); if !active.profiles.contains_key(&n) { return create_hysteria2_profile_named(&n); } } anyhow::bail!("no free hysteria2 profile name") }
+pub(in crate::api) fn hysteria2_server_names(profile: &str) -> Result<Vec<String>> {
+    let mut out=Vec::new(); let root=hysteria2_profile_root(profile).join("server");
+    if let Ok(rd)=fs::read_dir(root) { for ent in rd.flatten() { let p=ent.path(); if p.is_dir() { if let Some(n)=p.file_name().and_then(|s| s.to_str()) { if !n.starts_with('.') { crate::programs::hysteria2::ensure_valid_profile_name(n)?; out.push(n.to_string()); } } } } }
+    out.sort(); Ok(out)
+}
+pub(in crate::api) fn create_hysteria2_server_named(profile: &str, requested: &str) -> Result<String> {
+    crate::programs::hysteria2::ensure_valid_profile_name(profile)?; let name=requested.trim(); crate::programs::hysteria2::ensure_valid_profile_name(name)?; ensure_hysteria2_profile_layout(profile)?;
+    if hysteria2_profile_mode_is_vpn(profile) && !hysteria2_server_names(profile)?.is_empty() { anyhow::bail!("hysteria2_vpn_requires_single_server: VPN-режим hysteria2 поддерживает только один сервер."); }
+    let root=hysteria2_server_root(profile,name); if root.exists() { anyhow::bail!("server already exists"); }
+    fs::create_dir_all(root.join("log"))?; write_text_atomic(&root.join("config.json"), "")?; let port=suggest_hysteria2_server_port()?; write_json_pretty(&root.join("setting.json"), &default_hysteria2_server_setting_value(port))?; Ok(name.to_string())
+}
+pub(in crate::api) fn create_hysteria2_server_next(profile: &str) -> Result<String> { let names=hysteria2_server_names(profile)?; for i in 1..1000 { let n=i.to_string(); if !names.contains(&n) { return create_hysteria2_server_named(profile,&n); } } anyhow::bail!("no free hysteria2 server name") }
+pub(in crate::api) fn normalize_and_write_hysteria2_profile_setting(profile: &str, v: serde_json::Value) -> Result<serde_json::Value> {
+    let setting = crate::programs::hysteria2::normalize_setting_value(v)?;
+    if setting.mode.is_vpn() {
+        if hysteria2_server_names(profile)?.len() != 1 || hysteria2_enabled_server_count(profile)? != 1 {
+            anyhow::bail!("hysteria2_vpn_requires_single_server: VPN-режим hysteria2 поддерживает ровно один включённый сервер.");
+        }
+    } else {
+        ensure_hysteria2_port_free(setting.t2s_port, Some(profile), None, "t2s")?;
+        ensure_hysteria2_port_free(setting.t2s_web_port, Some(profile), None, "t2s web")?;
+        if setting.t2s_port == setting.t2s_web_port { anyhow::bail!("hysteria2_port_conflict: t2s и t2s web должны отличаться"); }
+    }
+    let normalized=serde_json::to_value(&setting)?; write_json_pretty(&hysteria2_profile_root(profile).join("setting.json"), &normalized)?; Ok(normalized)
+}
+
 pub(in crate::api) fn collect_existing_wireproxy_ports() -> BTreeSet<u16> {
     ProfilePortScan {
         profiles_root: wireproxy_profiles_root(),
@@ -830,6 +964,8 @@ pub(in crate::api) fn default_myproxy_proxy_value() -> serde_json::Value {
         "priority_speed_aware": false,
         "user": "",
         "pass": "",
+        "proxy_protocol": "socks5",
+        "tls_server_name": "",
         "wrapped_socks": { "host": "", "port": 0, "user": "", "pass": "" },
         "proto_mode": "tcp_udp"
     })

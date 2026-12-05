@@ -1,5 +1,5 @@
+# Local tools and downloaded build utilities
 /.tools/
-/application/.tools/
 
 # Local Android config
 /application/local.properties
@@ -69,8 +69,10 @@ build-tail.log
 .copilot-polish-summary.md
 .copilot-polish-summary*.md
 
-# local module zip build output
-out_module/
-
-# Local agent scratch (plans, notes)
-/.omp/
+# TGWS plugin Android build outputs
+/plugin/local.properties
+/plugin/keystore.properties
+/plugin/.gradle/
+/plugin/build/
+/plugin/app/build/
+.opencode/

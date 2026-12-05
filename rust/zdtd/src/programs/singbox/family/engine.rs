@@ -6,7 +6,7 @@ use crate::platform::android::pkg_uid::{self, Mode as UidMode, Sha256Tracker};
 use crate::common::apps::count_valid_uid_pairs;
 use crate::common::components::find_module_binary;
 use crate::common::fs::{ensure_parent_dir, is_nonempty_file, truncate_file};
-use crate::common::network::{configure_tun_addr, stable_netid, wait_tcp_port, wait_tun_link};
+use crate::common::network::{configure_tun_addr, wait_tcp_port, wait_tun_link};
 use crate::network::t2s::{
     format_ports_csv, launch_profile_t2s, profile_scope, T2sHotspotRouting, T2sProfileRouting,
     T2sSpawnConfig,
@@ -54,7 +54,11 @@ fn hotspot_profile_from_settings(spec: VariantSpec, api_settings: &settings::Api
     if !spec.hotspot_supported() {
         return None;
     }
-    api_settings.hotspot_t2s_singbox_profile().map(|s| s.to_string())
+    if spec.is_lx() {
+        api_settings.hotspot_t2s_singbox_lx_profile().map(|s| s.to_string())
+    } else {
+        api_settings.hotspot_t2s_singbox_profile().map(|s| s.to_string())
+    }
 }
 
 fn hotspot_profile(spec: VariantSpec) -> Option<String> {
@@ -552,23 +556,7 @@ pub(crate) fn enabled_tun_claims(spec: VariantSpec) -> Vec<(String, String)> {
 }
 
 pub(crate) fn enabled_cidr_claims(spec: VariantSpec) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    if spec.optional_component && !is_installed(spec) {
-        return out;
-    }
-    let Ok(active) = read_active_profiles(spec) else { return out };
-    let all_names: Vec<String> = active.profiles.keys().cloned().collect();
-    for (name, st) in active.profiles {
-        if !st.enabled { continue; }
-        let Ok(setting) = read_setting(spec, &name) else { continue; };
-        if !setting.mode.is_vpn() { continue; }
-        if !app_list_has_real_apps(&profile_root(spec, &name).join("app/uid/user_program")).unwrap_or(false) { continue; }
-        let Ok(netid) = stable_netid(spec.netid_base, spec.netid_max, &all_names, &name) else { continue; };
-        if let Ok((_, cidr, _)) = generated_tun_address_for_index(spec, netid - spec.netid_base) {
-            out.push((format!("{}/{}", spec.program_id.canonical(), name), cidr));
-        }
-    }
-    out
+    super::startup_vpn_inputs(spec).cidr_claims
 }
 
 pub(crate) fn validate_start_plan(spec: VariantSpec) -> Result<()> {
@@ -722,11 +710,7 @@ pub(crate) fn start_construction_profile(
     ensure_file(spec.binary)?;
 
     let api_settings = settings::load_api_settings().unwrap_or_default();
-    let hotspot_profile = if spec.hotspot_supported() {
-        api_settings.hotspot_t2s_singbox_profile().map(|s| s.to_string())
-    } else {
-        None
-    };
+    let hotspot_profile = hotspot_profile_from_settings(spec, &api_settings);
     let external_used = external_used_ports(spec);
     let other_enabled_names: Vec<String> = active
         .profiles
@@ -863,11 +847,7 @@ pub(crate) fn start_t2s_if_enabled_with_settings(
         ensure_file(spec.binary)?;
     }
 
-    let hotspot_profile = if spec.hotspot_supported() {
-        api_settings.hotspot_t2s_singbox_profile().map(|s| s.to_string())
-    } else {
-        None
-    };
+    let hotspot_profile = hotspot_profile_from_settings(spec, &api_settings);
 
     let external_used = external_used_ports(spec);
     let mut own_used = BTreeSet::<u16>::new();
@@ -909,8 +889,13 @@ pub(crate) fn start_t2s_if_enabled_with_settings(
     }
 
     let t2s_bin = if plans.iter().any(|plan| plan.needs_t2s) { Some(find_module_binary("t2s")?) } else { None };
-    if spec.hotspot_supported() && api_settings.hotspot_t2s_for_singbox() && hotspot_profile.is_none() {
-        warn!("sing-box: hotspot target is sing-box, but no hotspot profile is selected; using 127.0.0.1 for all profiles");
+    let hotspot_target = if spec.is_lx() {
+        api_settings.hotspot_t2s_for_singbox_lx()
+    } else {
+        api_settings.hotspot_t2s_for_singbox()
+    };
+    if spec.hotspot_supported() && hotspot_target && hotspot_profile.is_none() {
+        warn!("{}: hotspot target is {}, but no hotspot profile is selected; using 127.0.0.1 for all profiles", spec.label, spec.label);
     }
     if let Some(ref wanted_profile) = hotspot_profile {
         if !plans.iter().any(|plan| plan.name == *wanted_profile) {

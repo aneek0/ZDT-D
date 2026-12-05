@@ -13,6 +13,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.RepeatMode
@@ -40,8 +41,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -66,6 +65,8 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -124,7 +125,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.random.Random
 import java.util.Calendar
@@ -132,6 +132,7 @@ import com.android.zdtd.service.ui.AppUpdateBanner
 import com.android.zdtd.service.ui.AppUpdateSettings
 import com.android.zdtd.service.ui.settings.SettingsScreen
 import com.android.zdtd.service.ui.UnknownSourcesPermissionDialog
+import kotlin.math.roundToInt
 
 private const val REMOTE_CONTROL_FEATURE_ENABLED = false
 // Remote control is intentionally hidden/disabled for now: the feature is not stable yet.
@@ -184,12 +185,16 @@ fun ZdtdApp(
         onRefreshConflicts = actions::refreshInstallConflicts,
         onToggleConflictRemove = actions::setInstallConflictMarked,
         onRefreshZygiskInstallMarker = actions::refreshZygiskInstallMarker,
+        onRefreshInstallComponents = actions::refreshInstallComponentSelection,
+        onToggleInstallComponent = actions::setInstallComponentSelected,
         onToggleZygiskInstall = actions::requestSetInstallZygisk,
         onConfirmZygiskInstall = actions::confirmInstallZygisk,
         onDismissZygiskInstallConfirm = actions::dismissInstallZygiskConfirm,
         onDismissZygiskInstallRecovery = actions::dismissZygiskInstallRecoveryDialog,
         onDismissMetamoduleInstallBlocked = actions::dismissMetamoduleInstallBlockedDialog,
         onRetryInstallWithoutZygisk = actions::retryInstallWithoutZygisk,
+        onDownloadFullRootApk = actions::downloadFullRootApkForMismatchedModule,
+        onDismissOnlineModuleVersionMismatch = actions::dismissOnlineModuleVersionMismatchDialog,
       )
       SetupStep.REBOOT -> {
         when (rootState) {
@@ -214,8 +219,6 @@ fun ZdtdApp(
               appUpdateFlow = appUpdateFlow,
               backupFlow = backupFlow,
               programUpdatesFlow = programUpdatesFlow,
-              onOpenNfqwsTester = { },
-              onOpenBlockcheck = { },
               actions = actions,
             )
           }
@@ -242,7 +245,6 @@ private fun StartupDialogHost(
   onRetry: () -> Unit,
   onRestartDaemon: () -> Unit,
   onReinstall: () -> Unit,
-  onOpenSettings: () -> Unit,
   onExpandUpdate: () -> Unit,
   onUpdate: () -> Unit,
   onSkipUpdate: () -> Unit,
@@ -293,7 +295,6 @@ private fun StartupDialogHost(
     onRetry = onRetry,
     onRestartDaemon = onRestartDaemon,
     onReinstall = onReinstall,
-    onOpenSettings = onOpenSettings,
     onExpandUpdate = onExpandUpdate,
     onUpdate = onUpdate,
     onSkipUpdate = onSkipUpdate,
@@ -310,7 +311,6 @@ private fun StartupFullscreenContent(
   onRetry: () -> Unit,
   onRestartDaemon: () -> Unit,
   onReinstall: () -> Unit,
-  onOpenSettings: () -> Unit,
   onExpandUpdate: () -> Unit,
   onUpdate: () -> Unit,
   onSkipUpdate: () -> Unit,
@@ -476,12 +476,6 @@ private fun StartupFullscreenContent(
                   modifier = Modifier.fillMaxWidth(),
                 ) {
                   Text(stringResource(R.string.startup_reinstall_module))
-                }
-                TextButton(
-                  onClick = onOpenSettings,
-                  modifier = Modifier.fillMaxWidth(),
-                ) {
-                  Text(stringResource(R.string.settings_screen_title))
                 }
               }
             }
@@ -660,8 +654,7 @@ private fun StartupStagePill(text: String, active: Boolean, done: Boolean) {
 @Composable
 private fun DaemonUnavailableDialogHost(
   uiState: UiState,
-  onStartDaemon: () -> Unit,
-  onOpenSettings: () -> Unit,
+  onRestartDaemon: () -> Unit,
 ) {
   if (!uiState.daemonUnavailableVisible) return
 
@@ -705,11 +698,8 @@ private fun DaemonUnavailableDialogHost(
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         CircularProgressIndicator()
-        TextButton(onClick = onStartDaemon) {
+        TextButton(onClick = onRestartDaemon) {
           Text(stringResource(R.string.startup_restart_daemon))
-        }
-        TextButton(onClick = onOpenSettings) {
-          Text(stringResource(R.string.settings_screen_title))
         }
       }
     }
@@ -1077,15 +1067,26 @@ private fun SeasonalAppTitle(
         overflow = TextOverflow.Ellipsis,
       )
       if (isHome && christmasActive) {
-        Image(
-          painter = painterResource(R.drawable.ic_christmas_hat),
-          contentDescription = null,
+        // The hat has white trim and a white pompom. On the light theme those parts
+        // disappear against the white top card, so add a small dimming disc behind it.
+        val lightTheme = MaterialTheme.colorScheme.background.luminance() > 0.5f
+        Box(
           modifier = Modifier
             .align(Alignment.TopEnd)
             .offset(x = 8.dp, y = if (compact) (-8).dp else (-9).dp)
-            .size(if (compact) 24.dp else 27.dp)
-            .graphicsLayer { rotationZ = -11f },
-        )
+            .size(if (compact) 30.dp else 33.dp)
+            .clip(CircleShape)
+            .background(if (lightTheme) Color.Black.copy(alpha = 0.12f) else Color.Transparent),
+          contentAlignment = Alignment.Center,
+        ) {
+          Image(
+            painter = painterResource(R.drawable.ic_christmas_hat),
+            contentDescription = null,
+            modifier = Modifier
+              .size(if (compact) 24.dp else 27.dp)
+              .graphicsLayer { rotationZ = -11f },
+          )
+        }
       }
     }
   }
@@ -1109,6 +1110,60 @@ private fun parentAppsRoute(route: AppsRoute): AppsRoute = when (route) {
   is AppsRoute.Profile -> AppsRoute.Program(route.programId)
 }
 
+internal val RootAppsRouteSaver = listSaver<AppsRoute, String>(
+  save = { route ->
+    when (route) {
+      AppsRoute.List -> listOf("list")
+      AppsRoute.AnalysisTools -> listOf("analysis-tools")
+      AppsRoute.OptionalTools -> listOf("optional-tools")
+      AppsRoute.VpsServers -> listOf("vps-servers")
+      is AppsRoute.VpsServer -> listOf("vps-server", route.serverId)
+      // Composing the terminal opens a connection; return to the server details instead.
+      is AppsRoute.VpsTerminal -> listOf("vps-server", route.serverId)
+      is AppsRoute.VpsService -> listOf("vps-service", route.serverId, route.serviceId)
+      is AppsRoute.VpsProfile -> listOf("vps-profile", route.serverId, route.serviceId, route.profileId)
+      AppsRoute.ConstructionStudio -> listOf("construction-studio")
+      AppsRoute.DpiDetector -> listOf("dpi-detector")
+      AppsRoute.NfqwsTester -> listOf("nfqws-tester")
+      is AppsRoute.Blockcheck -> listOf("blockcheck", route.program, route.profile)
+      AppsRoute.Subscriptions -> listOf("subscriptions")
+      is AppsRoute.Program -> listOf("program", route.programId)
+      is AppsRoute.Profile -> listOf("profile", route.programId, route.profile)
+    }
+  },
+  restore = { saved ->
+    if (saved.any { it.isBlank() }) null else when (saved.size) {
+      3 -> when (saved[0]) {
+        "blockcheck" -> AppsRoute.Blockcheck(saved[1], saved[2])
+        else -> null
+      }
+      1 -> when (saved[0]) {
+        "list" -> AppsRoute.List
+        "analysis-tools" -> AppsRoute.AnalysisTools
+        "optional-tools" -> AppsRoute.OptionalTools
+        "vps-servers" -> AppsRoute.VpsServers
+        "construction-studio" -> AppsRoute.ConstructionStudio
+        "dpi-detector" -> AppsRoute.DpiDetector
+        "nfqws-tester" -> AppsRoute.NfqwsTester
+        "subscriptions" -> AppsRoute.Subscriptions
+        else -> null
+      }
+      2 -> when (saved[0]) {
+        "vps-server" -> AppsRoute.VpsServer(saved[1])
+        "program" -> AppsRoute.Program(saved[1])
+        else -> null
+      }
+      3 -> when (saved[0]) {
+        "vps-service" -> AppsRoute.VpsService(saved[1], saved[2])
+        "profile" -> AppsRoute.Profile(saved[1], saved[2])
+        else -> null
+      }
+      4 -> if (saved[0] == "vps-profile") AppsRoute.VpsProfile(saved[1], saved[2], saved[3]) else null
+      else -> null
+    }
+  },
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainShell(
@@ -1118,70 +1173,18 @@ private fun MainShell(
   appUpdateFlow: StateFlow<AppUpdateUiState>,
   backupFlow: StateFlow<BackupUiState>,
   programUpdatesFlow: StateFlow<ProgramUpdatesUiState>,
-  onOpenNfqwsTester: () -> Unit,
-  onOpenBlockcheck: () -> Unit,
   actions: ZdtdActions,
 ) {
-  var tab by remember { mutableStateOf(Tab.HOME) }
-  var appsRoute by remember { mutableStateOf<AppsRoute>(AppsRoute.List) }
-  val internalOnOpenNfqwsTester: () -> Unit = { appsRoute = AppsRoute.NfqwsTester }
-  val internalOnOpenAnalysisTools: () -> Unit = { appsRoute = AppsRoute.AnalysisTools }
-  val internalOnOpenConstructionStudio: () -> Unit = { appsRoute = AppsRoute.ConstructionStudio }
-  val internalOnOpenDpiDetector: () -> Unit = { appsRoute = AppsRoute.DpiDetector }
-  val internalOnOpenProgram: (String) -> Unit = { appsRoute = AppsRoute.Program(it) }
-  val uiState by uiStateFlow.collectAsStateWithLifecycle()
-  // Remember the most recent nfqws2 profile so blockcheck applies to the
-  // same profile the user was configuring, instead of a hard-coded default.
-  var lastStrategyProfile by rememberSaveable { mutableStateOf("nfqws2" to "default") }
-  LaunchedEffect(appsRoute) {
-    val r = appsRoute
-    if (r is AppsRoute.Profile && r.programId == "nfqws2") {
-      lastStrategyProfile = r.programId to r.profile
-    }
-  }
-  // "default" is not a real nfqws2 profile directory (profiles are "1", "2",
-  // ...), so opening blockcheck without ever visiting a profile used to load
-  // a config path that does not exist. Fall back to the enabled profile.
-  val strategyProfile by remember(uiState.programs, lastStrategyProfile) {
-    val (program, profile) = lastStrategyProfile
-    val names = uiState.programs.firstOrNull { it.id == program }?.profiles.orEmpty()
-    val resolved = profile.takeIf { want -> names.any { it.name == want } }
-      ?: names.firstOrNull { it.enabled }?.name
-      ?: names.firstOrNull()?.name
-      ?: profile
-    mutableStateOf(program to resolved)
-  }
-  val internalOnOpenProfile: (String, String) -> Unit = { pid, pr -> appsRoute = AppsRoute.Profile(pid, pr) }
-  val internalOnOpenBlockcheck: () -> Unit = {
-    val (p, pr) = strategyProfile
-    appsRoute = AppsRoute.Blockcheck(p, pr)
-  }
-  // Notification tap reopens the live scan; also make sure the apps tab is
-  // showing so the route is visible.
-  val blockcheckOpenRequests by com.android.zdtd.service.BlockcheckOpenRequest.requests.collectAsStateWithLifecycle()
-  LaunchedEffect(blockcheckOpenRequests) {
-    if (blockcheckOpenRequests <= 0L) return@LaunchedEffect
-    val running = com.android.zdtd.service.diagnostics.blockcheck.BlockcheckStore.state.value
-    if (!running.isRunning) return@LaunchedEffect
-    tab = Tab.APPS
-    appsRoute = AppsRoute.Blockcheck(
-      running.program.ifBlank { strategyProfile.first },
-      running.profile.ifBlank { strategyProfile.second },
-    )
-  }
-  val internalOnOpenOptionalTools: () -> Unit = { appsRoute = AppsRoute.OptionalTools }
-  val internalOnOpenVpsServers: () -> Unit = { appsRoute = AppsRoute.VpsServers }
-  val internalOnOpenVpsTerminal: (String) -> Unit = { serverId -> appsRoute = AppsRoute.VpsTerminal(serverId) }
-  val internalOnOpenVpsServer: (String) -> Unit = { serverId -> appsRoute = AppsRoute.VpsServer(serverId) }
-  val internalOnOpenVpsService: (String, String) -> Unit = { serverId, serviceId -> appsRoute = AppsRoute.VpsService(serverId, serviceId) }
-  val internalOnOpenVpsProfile: (String, String, String) -> Unit = { serverId, serviceId, profileId -> appsRoute = AppsRoute.VpsProfile(serverId, serviceId, profileId) }
+  var tab by rememberSaveable { mutableStateOf(Tab.HOME) }
+  var appsRoute by rememberSaveable(stateSaver = RootAppsRouteSaver) { mutableStateOf<AppsRoute>(AppsRoute.List) }
   var showLogs by remember { mutableStateOf(false) }
   var showBackup by remember { mutableStateOf(false) }
   var showDeleteModule by remember { mutableStateOf(false) }
   var showDeleteModuleNext by remember { mutableStateOf(false) }
-  var showSettings by remember { mutableStateOf(false) }
+  var showSettings by rememberSaveable { mutableStateOf(false) }
   var settingsCloseRequested by remember { mutableStateOf(false) }
   var programLogsTarget by remember { mutableStateOf<ProgramLogTarget?>(null) }
+
   var showWorldMapPrompt by remember { mutableStateOf(false) }
 
   // System Back behavior:
@@ -1247,6 +1250,49 @@ private fun MainShell(
   }
 
   val snackHost = remember { SnackbarHostState() }
+
+  val uiState by uiStateFlow.collectAsStateWithLifecycle()
+  // Remember the most recent nfqws2 profile so blockcheck applies to the
+  // same profile the user was configuring, instead of a hard-coded default.
+  var lastStrategyProfile by rememberSaveable { mutableStateOf("nfqws2" to "default") }
+  LaunchedEffect(appsRoute) {
+    val r = appsRoute
+    if (r is AppsRoute.Profile && r.programId == "nfqws2") {
+      lastStrategyProfile = r.programId to r.profile
+    }
+  }
+  // "default" is not a real nfqws2 profile directory (profiles are "1", "2",
+  // ...), so opening blockcheck without ever visiting a profile used to load
+  // a config path that does not exist. Fall back to the enabled profile.
+  val strategyProfile by remember(uiState.programs, lastStrategyProfile) {
+    val (program, profile) = lastStrategyProfile
+    val names = uiState.programs.firstOrNull { it.id == program }?.profiles.orEmpty()
+    val resolved = profile.takeIf { want -> names.any { it.name == want } }
+      ?: names.firstOrNull { it.enabled }?.name
+      ?: names.firstOrNull()?.name
+      ?: profile
+    mutableStateOf(program to resolved)
+  }
+  val internalOnOpenBlockcheck: () -> Unit = {
+    val (p, pr) = strategyProfile
+    appsRoute = AppsRoute.Blockcheck(p, pr)
+  }
+  // Notification tap reopens the live scan; also make sure the apps tab is
+  // showing so the route is visible.
+  val blockcheckOpenRequests by com.android.zdtd.service.BlockcheckOpenRequest.requests.collectAsStateWithLifecycle()
+  LaunchedEffect(blockcheckOpenRequests) {
+    if (blockcheckOpenRequests <= 0L) return@LaunchedEffect
+    val running = com.android.zdtd.service.diagnostics.blockcheck.BlockcheckStore.state.value
+    if (!running.isRunning) return@LaunchedEffect
+    tab = Tab.APPS
+    appsRoute = AppsRoute.Blockcheck(
+      running.program.ifBlank { strategyProfile.first },
+      running.profile.ifBlank { strategyProfile.second },
+    )
+  }
+
+
+
   val backup by backupFlow.collectAsStateWithLifecycle()
   val landscapeControl = rememberUseLandscapeControlLayout()
   val christmasSeasonActive = rememberChristmasSeasonActive()
@@ -1263,13 +1309,10 @@ private fun MainShell(
     !showDeleteModuleNext &&
     programLogsTarget == null
 
-  if (!showSettings) {
-    DaemonUnavailableDialogHost(
-      uiState = uiState,
-      onStartDaemon = actions::startDaemonManually,
-      onOpenSettings = { showSettings = true },
-    )
-  }
+  DaemonUnavailableDialogHost(
+    uiState = uiState,
+    onRestartDaemon = actions::startDaemonManually,
+  )
 
   if (backup.externalRestorePromptVisible) {
     AlertDialog(
@@ -1393,11 +1436,12 @@ private fun MainShell(
     val profile = appUpdate.hotspotProfile.ifBlank {
       when (program) {
         "singbox" -> appUpdate.hotspotT2sSingboxProfile
+        "singbox-lx" -> appUpdate.hotspotT2sSingboxLxProfile
         "wireproxy" -> appUpdate.hotspotT2sWireproxyProfile
         else -> ""
       }
     }
-    val needsProfile = mode == "vpn" || program == "singbox" || program == "wireproxy"
+    val needsProfile = mode == "vpn" || program == "singbox" || program == "singbox-lx" || program == "wireproxy"
     val hotspotInvalid = appUpdate.hotspotT2sEnabled && (
       program.isBlank() || (needsProfile && profile.isBlank())
       )
@@ -1500,6 +1544,14 @@ private fun MainShell(
   val floatingTopBarReserve = WindowInsets.statusBars
     .asPaddingValues()
     .calculateTopPadding() + (if (REMOTE_CONTROL_FEATURE_ENABLED && uiState.remoteTargetName.isNotBlank()) 104.dp else 74.dp)
+  val settingsTopReserve = if (REMOTE_CONTROL_FEATURE_ENABLED && uiState.remoteTargetName.isNotBlank()) 112.dp else 82.dp
+  // Settings content starts below the floating card, so the top of the shell
+  // uses the card colour instead of the near-black background gradient.
+  val settingsShellTopColor by animateColorAsState(
+    targetValue = if (showSettings) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.background,
+    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+    label = "settings_shell_top_color",
+  )
 
   LaunchedEffect(tab, showSettings) {
     actions.setActiveMainTab(if (showSettings) "SETTINGS" else tab.name)
@@ -1525,12 +1577,12 @@ private fun MainShell(
     tab == Tab.APPS && appsRoute == AppsRoute.ConstructionStudio -> stringResource(R.string.construction_studio_title)
     tab == Tab.APPS && appsRoute == AppsRoute.DpiDetector -> stringResource(R.string.dpi_detector_title)
     tab == Tab.APPS && appsRoute == AppsRoute.NfqwsTester -> stringResource(R.string.nfqws_tester_title)
-    tab == Tab.APPS && appsRoute is AppsRoute.Blockcheck -> stringResource(R.string.blockcheck_title)
     tab == Tab.APPS && appsRoute == AppsRoute.Subscriptions -> stringResource(R.string.subscriptions_title)
     tab == Tab.APPS && appsRoute is AppsRoute.Program -> {
       val route = appsRoute as AppsRoute.Program
       uiState.programs.firstOrNull { it.id == route.programId }?.name ?: route.programId
     }
+    tab == Tab.APPS && appsRoute is AppsRoute.Blockcheck -> stringResource(R.string.blockcheck_title)
     tab == Tab.APPS && appsRoute is AppsRoute.Profile -> {
       val route = appsRoute as AppsRoute.Profile
       val programName = uiState.programs.firstOrNull { it.id == route.programId }?.name ?: route.programId
@@ -1574,7 +1626,6 @@ private fun MainShell(
             null
           }
         }
-        else -> null
       }
     }
   }
@@ -1599,6 +1650,13 @@ private fun MainShell(
     animationSpec = tween(durationMillis = 560, easing = FastOutSlowInEasing),
     label = "main_shell_slide_from_right",
   )
+  // Settings used to zero this layer in a single frame, which made the switch jerk.
+  // Fade it with the same rhythm as the Settings surface instead.
+  val shellAlpha by animateFloatAsState(
+    targetValue = if (showSettings) 0f else mainContentAlpha,
+    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+    label = "main_shell_settings_alpha",
+  )
   val density = LocalDensity.current
   val mainContentSlidePx = with(density) { mainContentSlide.toPx() }
   Box(
@@ -1607,7 +1665,7 @@ private fun MainShell(
       .background(
         Brush.verticalGradient(
           colors = listOf(
-            MaterialTheme.colorScheme.background,
+            settingsShellTopColor,
             MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
             MaterialTheme.colorScheme.background,
           ),
@@ -1618,7 +1676,7 @@ private fun MainShell(
       modifier = Modifier
         .fillMaxSize()
         .graphicsLayer {
-          alpha = if (showSettings) 0f else mainContentAlpha
+          alpha = shellAlpha
           translationX = mainContentSlidePx
         }
         .focusProperties { canFocus = !showSettings }
@@ -1683,18 +1741,18 @@ private fun MainShell(
           uiStateFlow = uiStateFlow,
           appsRoute = appsRoute,
           onOpenAppsList = { appsRoute = AppsRoute.List },
-          onOpenProgram = internalOnOpenProgram,
-          onOpenProfile = internalOnOpenProfile,
-          onOpenAnalysisTools = internalOnOpenAnalysisTools,
-          onOpenOptionalTools = internalOnOpenOptionalTools,
-          onOpenVpsServers = internalOnOpenVpsServers,
-          onOpenVpsServer = internalOnOpenVpsServer,
-          onOpenVpsTerminal = internalOnOpenVpsTerminal,
-          onOpenVpsService = internalOnOpenVpsService,
-          onOpenVpsProfile = internalOnOpenVpsProfile,
-          onOpenConstructionStudio = internalOnOpenConstructionStudio,
-          onOpenDpiDetector = internalOnOpenDpiDetector,
-          onOpenNfqwsTester = internalOnOpenNfqwsTester,
+          onOpenProgram = { appsRoute = AppsRoute.Program(it) },
+          onOpenProfile = { pid, pr -> appsRoute = AppsRoute.Profile(pid, pr) },
+          onOpenAnalysisTools = { appsRoute = AppsRoute.AnalysisTools },
+          onOpenOptionalTools = { appsRoute = AppsRoute.OptionalTools },
+          onOpenVpsServers = { appsRoute = AppsRoute.VpsServers },
+          onOpenVpsServer = { serverId -> appsRoute = AppsRoute.VpsServer(serverId) },
+          onOpenVpsTerminal = { serverId -> appsRoute = AppsRoute.VpsTerminal(serverId) },
+          onOpenVpsService = { serverId, serviceId -> appsRoute = AppsRoute.VpsService(serverId, serviceId) },
+          onOpenVpsProfile = { serverId, serviceId, profileId -> appsRoute = AppsRoute.VpsProfile(serverId, serviceId, profileId) },
+          onOpenConstructionStudio = { appsRoute = AppsRoute.ConstructionStudio },
+          onOpenDpiDetector = { appsRoute = AppsRoute.DpiDetector },
+          onOpenNfqwsTester = { appsRoute = AppsRoute.NfqwsTester },
           onOpenBlockcheck = internalOnOpenBlockcheck,
           onOpenSubscriptions = { appsRoute = AppsRoute.Subscriptions },
           actions = actions,
@@ -1717,19 +1775,19 @@ private fun MainShell(
               uiStateFlow = uiStateFlow,
               appsRoute = appsRoute,
               onOpenAppsList = { appsRoute = AppsRoute.List },
-              onOpenProgram = internalOnOpenProgram,
-              onOpenProfile = internalOnOpenProfile,
-              onOpenAnalysisTools = internalOnOpenAnalysisTools,
-              onOpenOptionalTools = internalOnOpenOptionalTools,
-              onOpenVpsServers = internalOnOpenVpsServers,
-              onOpenVpsServer = internalOnOpenVpsServer,
-              onOpenVpsTerminal = internalOnOpenVpsTerminal,
-              onOpenVpsService = internalOnOpenVpsService,
-              onOpenVpsProfile = internalOnOpenVpsProfile,
-              onOpenConstructionStudio = internalOnOpenConstructionStudio,
-              onOpenDpiDetector = internalOnOpenDpiDetector,
-              onOpenNfqwsTester = internalOnOpenNfqwsTester,
-              onOpenBlockcheck = internalOnOpenBlockcheck,
+              onOpenProgram = { appsRoute = AppsRoute.Program(it) },
+              onOpenProfile = { pid, pr -> appsRoute = AppsRoute.Profile(pid, pr) },
+              onOpenAnalysisTools = { appsRoute = AppsRoute.AnalysisTools },
+              onOpenOptionalTools = { appsRoute = AppsRoute.OptionalTools },
+              onOpenVpsServers = { appsRoute = AppsRoute.VpsServers },
+              onOpenVpsServer = { serverId -> appsRoute = AppsRoute.VpsServer(serverId) },
+              onOpenVpsTerminal = { serverId -> appsRoute = AppsRoute.VpsTerminal(serverId) },
+              onOpenVpsService = { serverId, serviceId -> appsRoute = AppsRoute.VpsService(serverId, serviceId) },
+              onOpenVpsProfile = { serverId, serviceId, profileId -> appsRoute = AppsRoute.VpsProfile(serverId, serviceId, profileId) },
+              onOpenConstructionStudio = { appsRoute = AppsRoute.ConstructionStudio },
+              onOpenDpiDetector = { appsRoute = AppsRoute.DpiDetector },
+              onOpenNfqwsTester = { appsRoute = AppsRoute.NfqwsTester },
+          onOpenBlockcheck = internalOnOpenBlockcheck,
               onOpenSubscriptions = { appsRoute = AppsRoute.Subscriptions },
               actions = actions,
               snackHost = snackHost,
@@ -1743,7 +1801,7 @@ private fun MainShell(
               modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = floatingTopBarReserve)
-                .zIndex(1.5f),
+                .zIndex(13f),
             ) {
               AppUpdateBanner(
                 state = appUpdate,
@@ -1756,31 +1814,7 @@ private fun MainShell(
           }
         }
 
-        FloatingTopBarCard(
-          modifier = Modifier
-            .align(Alignment.TopCenter)
-            .zIndex(2f),
-          title = title,
-          canGoBack = canGoBack,
-          onBack = {
-            appsRoute = parentAppsRoute(appsRoute)
-          },
-          isHome = tab == Tab.HOME,
-          onTitleClick = { if (tab == Tab.HOME) showWorldMapPrompt = true },
-          programLogTarget = currentProgramLogTarget,
-          onOpenLogs = { target ->
-            if (target == null) showLogs = true else programLogsTarget = target
-          },
-          onOpenBackup = { showBackup = true },
-          onOpenSettings = {
-            settingsCloseRequested = false
-            showSettings = true
-          },
-          onOpenRemoteSetup = actions::openRemoteSetup,
-          remoteTargetName = uiState.remoteTargetName,
-          remoteTargetAddress = uiState.remoteTargetAddress,
-          onRemoteDisconnect = actions::exitRemoteControl,
-        )
+
 
         if (!vpsTerminalActive) {
           FloatingBottomNavigationCard(
@@ -1825,12 +1859,41 @@ private fun MainShell(
 
     }
 
+    if (!landscapeControl) {
+          FloatingTopBarCard(
+            modifier = Modifier
+              .align(Alignment.TopCenter)
+              .zIndex(12f),
+            title = title,
+            canGoBack = canGoBack,
+            onBack = {
+              if (showSettings) dismissSettings() else appsRoute = parentAppsRoute(appsRoute)
+            },
+            settingsActive = showSettings,
+            isHome = tab == Tab.HOME,
+            onTitleClick = { if (tab == Tab.HOME) showWorldMapPrompt = true },
+            programLogTarget = currentProgramLogTarget,
+            onOpenLogs = { target ->
+              if (target == null) showLogs = true else programLogsTarget = target
+            },
+            onOpenBackup = { showBackup = true },
+            onOpenSettings = {
+              settingsCloseRequested = false
+              showSettings = true
+            },
+            onOpenRemoteSetup = actions::openRemoteSetup,
+            remoteTargetName = uiState.remoteTargetName,
+            remoteTargetAddress = uiState.remoteTargetAddress,
+            onRemoteDisconnect = actions::exitRemoteControl,
+          )
+    }
+
     AnimatedVisibility(
       visible = showSettings,
-      enter = fadeIn(tween(durationMillis = 180)) +
-        slideInHorizontally(tween(durationMillis = 240)) { it / 8 },
-      exit = fadeOut(tween(durationMillis = 140)) +
-        slideOutHorizontally(tween(durationMillis = 180)) { it / 8 },
+      enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+        slideInHorizontally(tween(durationMillis = 220, easing = FastOutSlowInEasing)) { it / 10 },
+      exit = fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing)) +
+        slideOutHorizontally(tween(durationMillis = 200, easing = FastOutSlowInEasing)) { it / 10 },
     ) {
       Box(
         modifier = Modifier
@@ -1840,11 +1903,12 @@ private fun MainShell(
         RootSettingsScreen(
           appUpdate = appUpdate,
           actions = actions,
-          landscapeControl = landscapeControl,
-          daemonOnline = uiState.daemonOnline,
+          showBackButton = landscapeControl,
+          topContentPadding = if (landscapeControl) 0.dp else settingsTopReserve,
           loading = !settingsContentReady,
           onDismiss = { dismissSettings() },
           onDeleteModule = { dismissSettings { showDeleteModule = true } },
+          daemonOnline = uiState.daemonOnline,
         )
       }
     }
@@ -1856,10 +1920,6 @@ private fun MainShell(
         onRetry = actions::retryDaemonStartup,
         onRestartDaemon = actions::startDaemonManually,
         onReinstall = actions::openModuleInstaller,
-        onOpenSettings = {
-          startupHostVisible = false
-          showSettings = true
-        },
         onExpandUpdate = actions::showUpdatePrompt,
         onUpdate = actions::openModuleInstaller,
         onSkipUpdate = actions::dismissUpdatePrompt,
@@ -1920,67 +1980,67 @@ private fun LandscapeShellContent(
       .windowInsetsPadding(WindowInsets.safeDrawing),
   ) {
     Column(
-      modifier = Modifier
-        .fillMaxSize()
-        .padding(end = 104.dp),
+      modifier = Modifier.fillMaxSize(),
     ) {
-      LandscapeContentHeader(
-        title = title,
-        canGoBack = canGoBack,
-        onBack = onBack,
-        onTitleClick = onTitleClick,
-        isHome = tab == Tab.HOME,
-      )
-      AppUpdateBanner(
-        state = appUpdate,
-        onDismiss = actions::dismissAppUpdateBanner,
-        onUpdate = {
-          if (appUpdate.downloading) actions.cancelAppUpdateDownload() else actions.startAppUpdateDownload()
-        },
-      )
-      Box(Modifier.fillMaxSize()) {
-        TabBody(
-          tab = tab,
-          uiStateFlow = uiStateFlow,
-          appsRoute = appsRoute,
-          onOpenAppsList = onOpenAppsList,
-          onOpenProgram = onOpenProgram,
-          onOpenProfile = onOpenProfile,
-          onOpenAnalysisTools = onOpenAnalysisTools,
-          onOpenOptionalTools = onOpenOptionalTools,
-          onOpenVpsServers = onOpenVpsServers,
-          onOpenVpsServer = onOpenVpsServer,
-          onOpenVpsTerminal = onOpenVpsTerminal,
-          onOpenVpsService = onOpenVpsService,
-          onOpenVpsProfile = onOpenVpsProfile,
-          onOpenConstructionStudio = onOpenConstructionStudio,
-          onOpenDpiDetector = onOpenDpiDetector,
-          onOpenNfqwsTester = onOpenNfqwsTester,
-          onOpenBlockcheck = onOpenBlockcheck,
-          onOpenSubscriptions = onOpenSubscriptions,
-          actions = actions,
-          snackHost = snackHost,
-          tproxyEnabled = appUpdate.tproxyEnabled,
-          landscapeControl = true,
-          appsEntryFocusRequester = appsEntryFocusRequester,
-          appsNavFocusRequester = appsNavFocusRequester,
+      Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        LandscapeContentHeader(
+          modifier = Modifier.weight(1f),
+          title = title,
+          canGoBack = canGoBack,
+          onBack = onBack,
+          onTitleClick = onTitleClick,
+          isHome = tab == Tab.HOME,
+        )
+        LandscapeQuickActions(
+          modifier = Modifier.padding(top = 10.dp, end = 10.dp),
+          programLogTarget = programLogTarget,
+          onOpenLogs = onOpenLogs,
+          onOpenBackup = onOpenBackup,
+          onOpenSettings = onOpenSettings,
+          onOpenRemoteSetup = onOpenRemoteSetup,
+          remoteTargetName = remoteTargetName,
+          remoteTargetAddress = remoteTargetAddress,
+          onRemoteDisconnect = onRemoteDisconnect,
         )
       }
+      Column(Modifier.fillMaxWidth().weight(1f).padding(end = 104.dp)) {
+        AppUpdateBanner(
+          state = appUpdate,
+          onDismiss = actions::dismissAppUpdateBanner,
+          onUpdate = {
+            if (appUpdate.downloading) actions.cancelAppUpdateDownload() else actions.startAppUpdateDownload()
+          },
+        )
+        Box(Modifier.fillMaxSize()) {
+          TabBody(
+            tab = tab,
+            uiStateFlow = uiStateFlow,
+            appsRoute = appsRoute,
+            onOpenAppsList = onOpenAppsList,
+            onOpenProgram = onOpenProgram,
+            onOpenProfile = onOpenProfile,
+            onOpenAnalysisTools = onOpenAnalysisTools,
+            onOpenOptionalTools = onOpenOptionalTools,
+            onOpenVpsServers = onOpenVpsServers,
+            onOpenVpsServer = onOpenVpsServer,
+            onOpenVpsTerminal = onOpenVpsTerminal,
+            onOpenVpsService = onOpenVpsService,
+            onOpenVpsProfile = onOpenVpsProfile,
+            onOpenConstructionStudio = onOpenConstructionStudio,
+            onOpenDpiDetector = onOpenDpiDetector,
+            onOpenNfqwsTester = onOpenNfqwsTester,
+            onOpenBlockcheck = onOpenBlockcheck,
+            onOpenSubscriptions = onOpenSubscriptions,
+            actions = actions,
+            snackHost = snackHost,
+            tproxyEnabled = appUpdate.tproxyEnabled,
+            landscapeControl = true,
+            appsEntryFocusRequester = appsEntryFocusRequester,
+            appsNavFocusRequester = appsNavFocusRequester,
+          )
+        }
+      }
     }
-
-    LandscapeQuickActions(
-      modifier = Modifier
-        .align(Alignment.TopEnd)
-        .padding(top = 10.dp, end = 10.dp),
-      programLogTarget = programLogTarget,
-      onOpenLogs = onOpenLogs,
-      onOpenBackup = onOpenBackup,
-      onOpenSettings = onOpenSettings,
-      onOpenRemoteSetup = onOpenRemoteSetup,
-      remoteTargetName = remoteTargetName,
-      remoteTargetAddress = remoteTargetAddress,
-      onRemoteDisconnect = onRemoteDisconnect,
-    )
 
     LandscapeRightNav(
       modifier = Modifier
@@ -2000,6 +2060,7 @@ private fun LandscapeShellContent(
 
 @Composable
 private fun LandscapeContentHeader(
+  modifier: Modifier,
   title: String,
   canGoBack: Boolean,
   onBack: () -> Unit,
@@ -2007,8 +2068,7 @@ private fun LandscapeContentHeader(
   isHome: Boolean,
 ) {
   Row(
-    modifier = Modifier
-      .fillMaxWidth()
+    modifier = modifier
       .height(52.dp)
       .padding(start = 14.dp, end = 8.dp),
     verticalAlignment = Alignment.CenterVertically,
@@ -2095,12 +2155,10 @@ private fun RuntimeApplyStatusCard(
         Box(
           modifier = Modifier
             .weight(1f)
-            .heightIn(max = 160.dp)
-            .verticalScroll(rememberScrollState())
             .clipToBounds(),
         ) {
           AnimatedContent(
-            targetState = status,
+            targetState = status.state to status.message,
             transitionSpec = {
               val enter = slideInVertically(animationSpec = tween(260, easing = FastOutSlowInEasing)) { it } + fadeIn(tween(160))
               val exit = slideOutVertically(animationSpec = tween(260, easing = FastOutSlowInEasing)) { -it } + fadeOut(tween(160))
@@ -2108,10 +2166,9 @@ private fun RuntimeApplyStatusCard(
             },
             label = "runtime_apply_cube_bottom_to_top",
           ) { target ->
-            val message = when (target.state) {
-              "failed" -> target.error?.takeIf { it.isNotBlank() }
-                ?: stringResource(R.string.runtime_apply_failed_restart_service)
-              else -> target.message
+            val message = when (target.first) {
+              "failed" -> stringResource(R.string.runtime_apply_failed_restart_service)
+              else -> target.second
             }
             val flip by transition.animateFloat(
               transitionSpec = { tween(durationMillis = 260, easing = FastOutSlowInEasing) },
@@ -2127,8 +2184,8 @@ private fun RuntimeApplyStatusCard(
               style = MaterialTheme.typography.bodyMedium,
               fontWeight = FontWeight.SemiBold,
               color = MaterialTheme.colorScheme.onSurface,
-              maxLines = if (target.state == "failed") Int.MAX_VALUE else 2,
-              overflow = if (target.state == "failed") TextOverflow.Clip else TextOverflow.Ellipsis,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
             )
           }
         }
@@ -2284,19 +2341,49 @@ private fun FloatingTopBarCard(
   remoteTargetName: String,
   remoteTargetAddress: String,
   onRemoteDisconnect: () -> Unit,
+  settingsActive: Boolean = false,
 ) {
-  val shape = RoundedCornerShape(24.dp)
-  Box(
+  // One animation drives everything: the card width. The title and the action
+  // cluster are clipped by the shrinking card and fade with the same progress,
+  // so they travel with its right edge instead of having their own animations.
+  val cardAnimation = tween<Dp>(durationMillis = 520, easing = FastOutSlowInEasing)
+  val corner by animateDpAsState(
+    targetValue = if (settingsActive) 29.dp else 24.dp,
+    animationSpec = cardAnimation,
+    label = "settings_card_corner",
+  )
+  val shape = RoundedCornerShape(corner)
+  val backAlpha by animateFloatAsState(
+    targetValue = if (settingsActive) 1f else 0f,
+    animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+    label = "settings_card_back",
+  )
+  // Original layout: the title starts at the edge, no reserved arrow slot.
+  val cardStartPadding = if (canGoBack) 2.dp else 16.dp
+  BoxWithConstraints(
     modifier = modifier
       .fillMaxWidth()
       .statusBarsPadding()
       .padding(horizontal = 12.dp)
       .padding(top = 8.dp),
+    contentAlignment = Alignment.TopStart,
   ) {
+    val cardWidth by animateDpAsState(
+      targetValue = if (settingsActive) 58.dp else maxWidth,
+      animationSpec = cardAnimation,
+      label = "settings_card_width",
+    )
+    val cardHeight by animateDpAsState(
+      targetValue = if (settingsActive || !(REMOTE_CONTROL_FEATURE_ENABLED && remoteTargetName.isNotBlank())) 58.dp else 88.dp,
+      animationSpec = cardAnimation,
+      label = "settings_card_height",
+    )
+    val expandRange = (maxWidth - 58.dp).coerceAtLeast(1.dp)
+    val expandProgress = ((cardWidth - 58.dp) / expandRange).coerceIn(0f, 1f)
     Surface(
       modifier = Modifier
-        .fillMaxWidth()
-        .height(if (REMOTE_CONTROL_FEATURE_ENABLED && remoteTargetName.isNotBlank()) 88.dp else 58.dp)
+        .width(cardWidth)
+        .height(cardHeight)
         .clip(shape),
       shape = shape,
       color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
@@ -2304,46 +2391,60 @@ private fun FloatingTopBarCard(
       shadowElevation = 0.dp,
       border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.18f)),
     ) {
-      Column(
-        modifier = Modifier
-          .fillMaxSize()
-          .padding(start = if (canGoBack) 2.dp else 16.dp, end = 6.dp),
-      ) {
-        Row(
+      Box(Modifier.fillMaxSize()) {
+        Column(
           modifier = Modifier
-            .fillMaxWidth()
-            .height(58.dp),
-          verticalAlignment = Alignment.CenterVertically,
+            .fillMaxSize()
+            .padding(start = cardStartPadding, end = 6.dp),
         ) {
-          if (canGoBack) {
-            IconButton(
-              onClick = onBack,
-              modifier = Modifier.size(46.dp),
-            ) {
-              Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(58.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (canGoBack) {
+              Spacer(Modifier.size(48.dp))
+            }
+            SeasonalAppTitle(
+              title = title,
+              isHome = isHome,
+              onTitleClick = onTitleClick,
+              compact = true,
+              modifier = Modifier
+                .weight(1f)
+                .graphicsLayer { alpha = expandProgress },
+            )
+            Box(Modifier.graphicsLayer { alpha = expandProgress }) {
+              TopBarActionCluster(
+                programLogTarget = programLogTarget,
+                onOpenLogs = onOpenLogs,
+                onOpenBackup = onOpenBackup,
+                onOpenSettings = onOpenSettings,
+                onOpenRemoteSetup = onOpenRemoteSetup,
+              )
             }
           }
-          SeasonalAppTitle(
-            title = title,
-            isHome = isHome,
-            onTitleClick = onTitleClick,
-            compact = true,
-            modifier = Modifier.weight(1f),
-          )
-          TopBarActionCluster(
-            programLogTarget = programLogTarget,
-            onOpenLogs = onOpenLogs,
-            onOpenBackup = onOpenBackup,
-            onOpenSettings = onOpenSettings,
-            onOpenRemoteSetup = onOpenRemoteSetup,
+          RemoteTargetTopLine(
+            name = remoteTargetName,
+            address = remoteTargetAddress,
+            onRemoteSetup = onOpenRemoteSetup,
+            onDisconnect = onRemoteDisconnect,
           )
         }
-        RemoteTargetTopLine(
-          name = remoteTargetName,
-          address = remoteTargetAddress,
-          onRemoteSetup = onOpenRemoteSetup,
-          onDisconnect = onRemoteDisconnect,
-        )
+        // The back arrow floats above the content and never occupies a slot,
+        // so ZDT-D keeps its original position when no profile is active.
+        IconButton(
+          modifier = Modifier
+            .align(Alignment.CenterStart)
+            .padding(start = if (settingsActive) 6.dp else 2.dp)
+            .size(48.dp)
+            .alpha(if (settingsActive) backAlpha else if (canGoBack) 1f else 0f),
+          enabled = canGoBack || settingsActive,
+          onClick = onBack,
+        ) {
+          Icon(Icons.Filled.ArrowBack, contentDescription = stringResource(R.string.cd_back))
+        }
       }
     }
   }
@@ -2495,30 +2596,32 @@ private fun LandscapeQuickActions(
   remoteTargetAddress: String,
   onRemoteDisconnect: () -> Unit,
 ) {
+  val actionSize = ROOT_QUICK_ACTION_SIZE_DP.dp
   Surface(
-    modifier = modifier,
+    // Bound the optional remote line with room for per-item pixel rounding.
+    modifier = modifier.widthIn(max = (rootLandscapeQuickActionsWidth(REMOTE_CONTROL_FEATURE_ENABLED) + 4).dp),
     shape = RoundedCornerShape(28.dp),
     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
     tonalElevation = 3.dp,
     shadowElevation = 8.dp,
   ) {
-    Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
+    Column(modifier = Modifier.padding(horizontal = ROOT_QUICK_ACTION_PADDING_DP.dp, vertical = 4.dp)) {
       Row(
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(ROOT_QUICK_ACTION_SPACING_DP.dp),
       ) {
         if (REMOTE_CONTROL_FEATURE_ENABLED) {
-          IconButton(onClick = { onOpenRemoteSetup() }, modifier = Modifier.size(44.dp)) {
+          IconButton(onClick = { onOpenRemoteSetup() }, modifier = Modifier.size(actionSize)) {
             Icon(Icons.Filled.Sync, contentDescription = "Remote", modifier = Modifier.size(26.dp))
           }
         }
-        IconButton(onClick = { onOpenSettings() }, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = { onOpenSettings() }, modifier = Modifier.size(actionSize)) {
           Icon(Icons.Filled.Settings, contentDescription = stringResource(R.string.cd_settings), modifier = Modifier.size(26.dp))
         }
-        IconButton(onClick = { onOpenBackup() }, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = { onOpenBackup() }, modifier = Modifier.size(actionSize)) {
           Icon(Icons.Filled.CloudDownload, contentDescription = stringResource(R.string.cd_backup), modifier = Modifier.size(26.dp))
         }
-        IconButton(onClick = { onOpenLogs(programLogTarget) }, modifier = Modifier.size(44.dp)) {
+        IconButton(onClick = { onOpenLogs(programLogTarget) }, modifier = Modifier.size(actionSize)) {
           Icon(Icons.Filled.BugReport, contentDescription = stringResource(R.string.cd_logs), modifier = Modifier.size(26.dp))
         }
       }
@@ -2632,14 +2735,16 @@ private fun LandscapeNavIcon(
 private fun RootSettingsScreen(
   appUpdate: AppUpdateUiState,
   actions: ZdtdActions,
-  landscapeControl: Boolean,
-  daemonOnline: Boolean,
+  showBackButton: Boolean,
+  topContentPadding: Dp = 0.dp,
   loading: Boolean,
   onDismiss: () -> Unit,
   onDeleteModule: () -> Unit,
+  daemonOnline: Boolean,
 ) {
   val content: @Composable () -> Unit = {
     AppUpdateSettings(
+      topContentPadding = topContentPadding,
       enabled = appUpdate.enabled,
       onToggle = actions::setAppUpdateChecksEnabled,
       onCheckNow = actions::checkAppUpdateNow,
@@ -2671,9 +2776,11 @@ private fun RootSettingsScreen(
       hotspotProfile = appUpdate.hotspotProfile,
       hotspotT2sTarget = appUpdate.hotspotT2sTarget,
       hotspotT2sSingboxProfile = appUpdate.hotspotT2sSingboxProfile,
+      hotspotT2sSingboxLxProfile = appUpdate.hotspotT2sSingboxLxProfile,
       hotspotT2sWireproxyProfile = appUpdate.hotspotT2sWireproxyProfile,
       hotspotT2sCaptureAll = appUpdate.hotspotT2sCaptureAll,
       hotspotSingboxProfiles = appUpdate.hotspotSingboxProfiles,
+      hotspotSingboxLxProfiles = appUpdate.hotspotSingboxLxProfiles,
       hotspotWireproxyProfiles = appUpdate.hotspotWireproxyProfiles,
       hotspotProxyPrograms = appUpdate.hotspotProxyPrograms,
       hotspotVpnPrograms = appUpdate.hotspotVpnPrograms,
@@ -2702,15 +2809,18 @@ private fun RootSettingsScreen(
       resettingModuleIdentifier = appUpdate.resettingModuleIdentifier,
       onResetModuleIdentifier = actions::resetModuleIdentifier,
       onDeleteModule = onDeleteModule,
-      landscapeColumns = landscapeControl,
     )
   }
 
   SettingsScreen(
     onDismiss = onDismiss,
     loading = loading,
+    showBackButton = showBackButton,
+    topContentPadding = topContentPadding,
+    contentFillsHeight = true,
   ) {
-    content()
+    // Restore the Settings screen, not pending confirmations saved by its content.
+    CompositionLocalProvider(LocalSaveableStateRegistry provides null, content = content)
   }
 }
 
@@ -2808,6 +2918,7 @@ private fun supportsProgramLogs(programId: String, profile: String?): Boolean {
       "byedpi",
       "sing-box",
       "sing-box-lx",
+      "hysteria2",
       "wireproxy",
       "myproxy",
       "myprogram",
@@ -2986,61 +3097,70 @@ private fun TabBody(
     keyboardController?.hide()
   }
 
-  AnimatedContent(
-    targetState = tab,
-    transitionSpec = {
-      // Keep root navigation visually consistent with the non-root shell.
-      // The selected section glides in from its logical side while the old
-      // section glides away, with a short fade and no depth/scale distortion.
-      val forward = targetState.ordinal > initialState.ordinal
-      val enter = fadeIn(tween(160)) + slideInHorizontally(tween(220)) { width ->
-        if (forward) width / 6 else -width / 6
-      }
-      val exit = fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { width ->
-        if (forward) -width / 6 else width / 6
-      }
-      (enter togetherWith exit).using(SizeTransform(clip = false))
-    },
-    label = "rootTabTransition",
-  ) { currentTab ->
-    stateHolder.SaveableStateProvider(currentTab.name) {
-      Box(Modifier.fillMaxSize()) {
-        when (currentTab) {
-          Tab.HOME -> HomeScreen(
-            uiStateFlow = uiStateFlow,
-            actions = actions,
-            topContentPadding = topContentPadding,
-            bottomContentPadding = bottomContentPadding,
-          )
-          Tab.STATS -> StatsScreen(uiStateFlow = uiStateFlow, actions = actions, topContentPadding = topContentPadding, bottomContentPadding = bottomContentPadding)
-          Tab.SUPPORT -> SupportScreen(topContentPadding = topContentPadding)
-          Tab.APPS -> AppsHost(
-            uiStateFlow = uiStateFlow,
-            route = appsRoute,
-            onOpenAppsList = onOpenAppsList,
-            onOpenProgram = onOpenProgram,
-            onOpenProfile = onOpenProfile,
-            onOpenAnalysisTools = onOpenAnalysisTools,
-            onOpenOptionalTools = onOpenOptionalTools,
-            onOpenVpsServers = onOpenVpsServers,
-            onOpenVpsServer = onOpenVpsServer,
-            onOpenVpsTerminal = onOpenVpsTerminal,
-            onOpenVpsService = onOpenVpsService,
-            onOpenVpsProfile = onOpenVpsProfile,
-            onOpenConstructionStudio = onOpenConstructionStudio,
-            onOpenDpiDetector = onOpenDpiDetector,
-            onOpenNfqwsTester = onOpenNfqwsTester,
-            onOpenBlockcheck = onOpenBlockcheck,
-            onOpenSubscriptions = onOpenSubscriptions,
-            actions = actions,
-            snackHost = snackHost,
-            tproxyEnabled = tproxyEnabled,
-            landscapeControl = landscapeControl,
-            topContentPadding = topContentPadding,
-            bottomContentPadding = bottomContentPadding,
-            appsEntryFocusRequester = appsEntryFocusRequester,
-            appsNavFocusRequester = appsNavFocusRequester,
-          )
+  CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+    // Keep Apps state across in-app tab changes, but don't restore confirmations
+    // such as VPS reboot when restoring a route after activity recreation.
+    val appsStateHolder = rememberSaveableStateHolder()
+    AnimatedContent(
+      targetState = tab,
+      transitionSpec = {
+        // Keep root navigation visually consistent with the non-root shell.
+        // The selected section glides in from its logical side while the old
+        // section glides away, with a short fade and no depth/scale distortion.
+        val forward = targetState.ordinal > initialState.ordinal
+        val enter = fadeIn(tween(160)) + slideInHorizontally(tween(220)) { width ->
+          if (forward) width / 6 else -width / 6
+        }
+        val exit = fadeOut(tween(160)) + slideOutHorizontally(tween(220)) { width ->
+          if (forward) -width / 6 else width / 6
+        }
+        (enter togetherWith exit).using(SizeTransform(clip = false))
+      },
+      label = "rootTabTransition",
+    ) { currentTab ->
+      val tabStateHolder = if (currentTab == Tab.APPS) appsStateHolder else stateHolder
+      tabStateHolder.SaveableStateProvider(currentTab.name) {
+        Box(Modifier.fillMaxSize()) {
+          when (currentTab) {
+            Tab.HOME -> HomeScreen(
+              uiStateFlow = uiStateFlow,
+              actions = actions,
+              topContentPadding = topContentPadding,
+              bottomContentPadding = bottomContentPadding,
+            )
+            Tab.STATS -> StatsScreen(uiStateFlow = uiStateFlow, actions = actions, topContentPadding = topContentPadding, bottomContentPadding = bottomContentPadding)
+            Tab.SUPPORT -> SupportScreen(
+              topContentPadding = topContentPadding,
+              bottomContentPadding = bottomContentPadding,
+            )
+            Tab.APPS -> AppsHost(
+              uiStateFlow = uiStateFlow,
+              route = appsRoute,
+              onOpenAppsList = onOpenAppsList,
+              onOpenProgram = onOpenProgram,
+              onOpenProfile = onOpenProfile,
+              onOpenAnalysisTools = onOpenAnalysisTools,
+              onOpenOptionalTools = onOpenOptionalTools,
+              onOpenVpsServers = onOpenVpsServers,
+              onOpenVpsServer = onOpenVpsServer,
+              onOpenVpsTerminal = onOpenVpsTerminal,
+              onOpenVpsService = onOpenVpsService,
+              onOpenVpsProfile = onOpenVpsProfile,
+              onOpenConstructionStudio = onOpenConstructionStudio,
+              onOpenDpiDetector = onOpenDpiDetector,
+              onOpenNfqwsTester = onOpenNfqwsTester,
+              onOpenBlockcheck = onOpenBlockcheck,
+              onOpenSubscriptions = onOpenSubscriptions,
+              actions = actions,
+              snackHost = snackHost,
+              tproxyEnabled = tproxyEnabled,
+              landscapeControl = landscapeControl,
+              topContentPadding = topContentPadding,
+              bottomContentPadding = bottomContentPadding,
+              appsEntryFocusRequester = appsEntryFocusRequester,
+              appsNavFocusRequester = appsNavFocusRequester,
+            )
+          }
         }
       }
     }

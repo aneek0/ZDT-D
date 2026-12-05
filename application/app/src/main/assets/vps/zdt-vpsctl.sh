@@ -35,6 +35,35 @@ profile_dir() { printf '%s/profiles/%s/%s' "$ZDT_STATE" "$1" "$2"; }
 load_meta() { source "$(profile_dir "$1" "$2")/meta.env"; }
 ensure_dirs() { mkdir -p "$ZDT_ROOT/bin" "$ZDT_ETC" "$ZDT_STATE/services" "$ZDT_STATE/profiles" "$ZDT_LOG" "$ZDT_BACKUP"; }
 
+# URnetwork (prebuilt VPS bundle from the pinned release).
+URNETWORK_RELEASE_BASE="https://github.com/aneek0/urnetwork-termux/releases/download/vps-v1"
+URNETWORK_VERSION="vps-v1"
+URNETWORK_DIR="$ZDT_ROOT/urnetwork"
+URNETWORK_ETC="$ZDT_ETC/urnetwork"
+URNETWORK_PROFILE_DIR="$ZDT_STATE/profiles/urnetwork"
+URNETWORK_LOG_DIR="$ZDT_LOG/urnetwork"
+URNETWORK_JWT_FILE="$URNETWORK_ETC/jwt"
+URNETWORK_CONFIG="$URNETWORK_ETC/config"
+URNETWORK_UNIT="zdt-urnetwork.service"
+URNETWORK_USER="zdt-urnetwork"
+URNETWORK_TUN="urnet0"
+URNETWORK_TUN_ADDR="10.200.0.2/24"
+URNETWORK_TABLE="ur_exit"
+URNETWORK_TABLE_ID="105"
+URNETWORK_FWMARK="0x5555"
+URNETWORK_SOCKS="127.0.0.1:9999"
+URNETWORK_COUNTRY="Germany"
+URNETWORK_REGION=""
+URNETWORK_CITY=""
+URNETWORK_PROVIDER_ID=""
+URNETWORK_MAX_MEMORY="512mib"
+URNETWORK_NO_PORT_MAPPING=1
+URNETWORK_API_URL="https://api.bringyour.com"
+URNETWORK_PLATFORM_URL="wss://connect.bringyour.com"
+URNETWORK_MANGLE_CHAIN="ZDT_UR_BYPASS"
+# Hosts whose addresses must keep using the main table (service control plane).
+URNETWORK_API_HOSTS="api.bringyour.com connect.bringyour.com whodis.bringyour.com extender.bringyour.com api.urnetwork.com connect.urnetwork.com exchange.urnetwork.com"
+
 
 stats_port_reserved() {
   local port=$1 meta
@@ -74,7 +103,7 @@ restore_unit_states() {
 }
 
 managed_units() {
-  systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^(zdt-vps-firewall\.service|zdt-dnscrypt\.service|zdt-openvpn-net-.*\.service|zdt-xray-.*\.service|zdt-hysteria2-.*\.service|openvpn-server@zdt-.*\.service|wg-quick@zdtwg.*\.service)$' || true
+  systemctl list-unit-files --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^(zdt-vps-firewall\.service|zdt-dnscrypt\.service|zdt-urnetwork\.service|zdt-openvpn-net-.*\.service|zdt-xray-.*\.service|zdt-hysteria2-.*\.service|openvpn-server@zdt-.*\.service|wg-quick@zdtwg.*\.service)$' || true
 }
 stop_managed_units() {
   local units=()
@@ -85,6 +114,7 @@ restore_managed_units() {
   systemctl daemon-reload >/dev/null 2>&1 || true
   [[ -x $ZDT_ROOT/bin/rebuild-firewall && -f $SYSTEMD_DIR/zdt-vps-firewall.service ]] && systemctl enable --now zdt-vps-firewall.service >/dev/null 2>&1 || true
   [[ -f $ZDT_STATE/services/dnscrypt.version && -f $SYSTEMD_DIR/zdt-dnscrypt.service ]] && systemctl enable --now zdt-dnscrypt.service >/dev/null 2>&1 || true
+  [[ -f $ZDT_STATE/services/urnetwork.version && -f $SYSTEMD_DIR/zdt-urnetwork.service ]] && systemctl enable --now zdt-urnetwork.service >/dev/null 2>&1 || true
   local p
   for p in "$ZDT_STATE/profiles/openvpn"/*; do
     [[ -f $p/meta.env ]] || continue; source "$p/meta.env"
@@ -123,7 +153,9 @@ begin_tx() {
     "$SYSCTL_FILE" "$SYSTEMD_DIR"/zdt-vps-firewall.service "$SYSTEMD_DIR"/zdt-dnscrypt.service \
     "$SYSTEMD_DIR"/zdt-openvpn-net-*.service "$SYSTEMD_DIR"/zdt-xray-*.service \
     "$SYSTEMD_DIR"/zdt-hysteria2-*.service "$SYSTEMD_DIR"/openvpn-server@zdt-*.service.d "$OPENVPN_DIR"/zdt-*.conf \
-    "$WIREGUARD_DIR"/zdtwg*.conf /etc/letsencrypt/renewal-hooks/deploy/zdt-vps-reload; do
+    "$WIREGUARD_DIR"/zdtwg*.conf /etc/letsencrypt/renewal-hooks/deploy/zdt-vps-reload \
+    "$URNETWORK_ETC" "$URNETWORK_PROFILE_DIR" "$ZDT_STATE/services/urnetwork.version" \
+    "$SYSTEMD_DIR/zdt-urnetwork.service" /etc/iproute2/rt_tables; do
     [[ -e $p || -L $p ]] && paths+=("$p")
   done
   if (( ${#paths[@]} > 0 )); then tar -czpf "$TX_BACKUP/state.tar.gz" "${paths[@]}" 2>/dev/null || true; fi
@@ -142,6 +174,9 @@ cleanup_managed_files() {
     "$WIREGUARD_DIR"/zdtwg*.conf "$SYSCTL_FILE"
   rm -rf "$SYSTEMD_DIR"/openvpn-server@zdt-*.service.d 2>/dev/null || true
   rm -f /etc/letsencrypt/renewal-hooks/deploy/zdt-vps-reload
+  rm -f "$SYSTEMD_DIR/$URNETWORK_UNIT"
+  rm -rf "$URNETWORK_ETC" "$URNETWORK_PROFILE_DIR"
+  remove_urnetwork_exit_rules || true
   while iptables -w 5 -D INPUT -j "$FIREWALL_CHAIN" 2>/dev/null; do :; done
   iptables -w 5 -F "$FIREWALL_CHAIN" 2>/dev/null || true
   iptables -w 5 -X "$FIREWALL_CHAIN" 2>/dev/null || true
@@ -330,13 +365,14 @@ external_service_warning() {
     xray) command -v xray >/dev/null 2>&1 && warn 'An external Xray installation was detected. ZDT-D will install an isolated copy.' || true ;;
     hysteria2) command -v hysteria >/dev/null 2>&1 && warn 'An external Hysteria installation was detected. ZDT-D will install an isolated copy.' || true ;;
     wireproxy) find /etc/wireguard -type f -name '*.conf' ! -name 'zdtwg*' 2>/dev/null | grep -q . && warn 'Existing WireGuard configurations were detected. ZDT-D profiles are isolated and are not adopted.' || true ;;
+    urnetwork) command -v proxy-socks >/dev/null 2>&1 && warn 'An external URnetwork proxy-socks installation was detected. ZDT-D will use its own isolated bundle.' || true ;;
   esac
 }
 
 service_installed() { local kind=$1; [[ -e $ZDT_STATE/services/$kind || -e $ZDT_STATE/services/$kind.version ]]; }
 any_managed_service() {
   local k
-  for k in dnscrypt openvpn xray hysteria2 wireproxy; do service_installed "$k" && return 0; done
+  for k in dnscrypt openvpn xray hysteria2 wireproxy urnetwork; do service_installed "$k" && return 0; done
   return 1
 }
 
@@ -874,6 +910,691 @@ ZDT_STRONG_PATCH
   stage 'Cleaning up build files'
   rm -rf "$work"
   info 'OpenVPN build files removed'
+}
+
+# ---------------------------------------------------------------------------
+# URnetwork service
+# ---------------------------------------------------------------------------
+
+urnetwork_config_set() {
+  local key=$1 value=$2 file=$URNETWORK_CONFIG tmp stored
+  stored=$value
+  # Values such as API_HOSTS contain spaces. Quote those so start.sh can still
+  # source the config; plain tokens stay verbatim for compatibility.
+  if [[ $stored =~ [^A-Za-z0-9_./:=@+,-] ]]; then
+    stored=${stored//\\/\\\\}
+    stored=${stored//\"/\\\"}
+    stored=${stored//\$/\\\$}
+    stored=${stored//\`/\\\`}
+    stored="\"$stored\""
+  fi
+  [[ -f $file ]] || : > "$file"
+  tmp="$file.tmp.$$"
+  URNETWORK_CFG_VALUE=$stored awk -v k="$key" '
+    BEGIN { v = ENVIRON["URNETWORK_CFG_VALUE"] }
+    index($0, k "=") == 1 { print k "=" v; seen=1; next }
+    { print }
+    END { if (!seen) print k "=" v }
+  ' "$file" > "$tmp"
+  mv -f "$tmp" "$file"
+  chown root:root "$file"; chmod 0644 "$file"
+}
+
+urnetwork_config_get() {
+  local key=$1
+  [[ -f $URNETWORK_CONFIG ]] || return 0
+  awk -F= -v k="$key" '$1==k {sub(/^[^=]*=/, ""); gsub(/^"|"$/, ""); print; exit}' "$URNETWORK_CONFIG"
+}
+
+urnetwork_hosts() {
+  local configured
+  configured=$(urnetwork_config_get API_HOSTS)
+  printf '%s\n' ${configured:-$URNETWORK_API_HOSTS}
+}
+
+URNETWORK_SETTING_KEYS=(
+  SHARE ROUTING COUNTRY REGION CITY PROVIDER_ID SOCKS_ADDR MAX_MEMORY
+  NO_PORT_MAPPING API_URL PLATFORM_URL API_HOSTS
+)
+
+urnetwork_setting_valid() {
+  local key=$1 k
+  for k in "${URNETWORK_SETTING_KEYS[@]}"; do
+    [[ $key == "$k" ]] && return 0
+  done
+  return 1
+}
+
+get_urnetwork_settings() {
+  local key value
+  for key in "${URNETWORK_SETTING_KEYS[@]}"; do
+    value=$(urnetwork_config_get "$key")
+    printf 'ZDT_SETTING_%s=%s\n' "$key" "$value"
+  done
+}
+
+set_urnetwork_settings() {
+  (($# > 0)) || die 'At least one KEY=VALUE setting is required'
+  local entry key value i
+  local -a keys=() values=()
+  for entry in "$@"; do
+    [[ $entry == *=* ]] || die "Invalid setting (expected KEY=VALUE): $entry"
+    key=${entry%%=*}
+    value=${entry#*=}
+    urnetwork_setting_valid "$key" || die "Unknown URnetwork setting: $key"
+    [[ $value != *$'\n'* && $value != *$'\r'* ]] || die "Invalid value for $key: newlines are not allowed"
+    ((${#value} <= 512)) || die "Value for $key is too long (maximum 512 characters)"
+    keys+=("$key"); values+=("$value")
+  done
+  for ((i=0; i<${#keys[@]}; i++)); do
+    urnetwork_config_set "${keys[$i]}" "${values[$i]}"
+  done
+  printf 'ZDT_SETTINGS=updated\n'
+}
+
+install_urnetwork() {
+  local share=${1:-noshare} jwt arch asset_arch asset tmp src candidate
+  case "$share" in share|noshare) ;; *) die 'Share flag must be share or noshare' ;; esac
+  external_service_warning urnetwork
+  stage 'Installing URnetwork dependencies'
+  apt_install curl ca-certificates tar acl python3
+  ensure_dirs
+  mkdir -p "$URNETWORK_DIR" "$URNETWORK_ETC" "$URNETWORK_PROFILE_DIR" "$URNETWORK_LOG_DIR"
+
+  jwt=$(printf '%s' "${ZDT_URNETWORK_JWT:-}" | tr -d '\r\n')
+  [[ -n $jwt ]] || die 'ZDT_URNETWORK_JWT environment variable must contain the network JWT'
+  info 'Network JWT supplied through the environment'
+
+  # The service may still be running from a previous install attempt. Stop it
+  # before replacing its binaries, otherwise cp fails with "Text file busy".
+  if systemctl is-active --quiet "$URNETWORK_UNIT" 2>/dev/null; then
+    stage 'Stopping URnetwork service'
+    run_visible systemctl stop "$URNETWORK_UNIT"
+  fi
+
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64|amd64) asset_arch=amd64 ;;
+    aarch64|arm64) asset_arch=arm64 ;;
+    *) die "Unsupported architecture for URnetwork: $arch" ;;
+  esac
+  asset="urnetwork-vps-linux-${asset_arch}.tar.gz"
+  tmp=$(mktemp -d)
+
+  stage 'Downloading prebuilt bundle'
+  curl -fL --retry 3 --connect-timeout 30 "$URNETWORK_RELEASE_BASE/$asset" -o "$tmp/$asset" \
+    || die "Unable to download URnetwork bundle $asset"
+  curl -fL --retry 3 --connect-timeout 30 "$URNETWORK_RELEASE_BASE/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt" \
+    || die 'Unable to download URnetwork SHA256SUMS.txt'
+
+  stage 'Verifying checksum'
+  awk -v a="$asset" 'length($1)==64 && $1 ~ /^[0-9a-fA-F]+$/ { n=$2; sub(/^\*/, "", n); if (n==a) print $1 "  " a }' \
+    "$tmp/SHA256SUMS.txt" > "$tmp/expected.sha256"
+  [[ -s $tmp/expected.sha256 ]] || die "No checksum entry for $asset in SHA256SUMS.txt"
+  (cd "$tmp" && sha256sum -c expected.sha256) || die 'URnetwork bundle checksum mismatch'
+
+  stage 'Installing service'
+  mkdir -p "$tmp/extract"
+  tar -xzf "$tmp/$asset" -C "$tmp/extract"
+  src="$tmp/extract"
+  if [[ ! -f $src/proxy-socks ]]; then
+    for candidate in "$tmp/extract"/*; do
+      [[ -f $candidate/proxy-socks ]] && { src=$candidate; break; }
+    done
+  fi
+  [[ -f $src/proxy-socks ]] || die 'URnetwork bundle does not contain proxy-socks'
+  if [[ -f $src/SHA256SUMS.txt ]]; then
+    (cd "$src" && sha256sum -c SHA256SUMS.txt) || die 'URnetwork binary checksum mismatch'
+  fi
+  cp -a "$src"/. "$URNETWORK_DIR"/
+  find "$URNETWORK_DIR" -maxdepth 1 -type f -exec chmod 0755 {} +
+  for candidate in proxy-socks provider tun2socks; do
+    [[ -f $URNETWORK_DIR/$candidate ]] || warn "URnetwork bundle does not contain $candidate"
+  done
+  rm -rf "$tmp"
+
+  if ! id -u "$URNETWORK_USER" >/dev/null 2>&1; then
+    useradd --system --user-group --home-dir "$URNETWORK_PROFILE_DIR" --shell /usr/sbin/nologin "$URNETWORK_USER"
+  fi
+  chown -R "$URNETWORK_USER:$URNETWORK_USER" "$URNETWORK_PROFILE_DIR" "$URNETWORK_LOG_DIR"
+
+  local old_umask; old_umask=$(umask)
+  umask 077
+  printf '%s\n' "$jwt" > "$URNETWORK_JWT_FILE"
+  umask "$old_umask"
+  chown root:root "$URNETWORK_JWT_FILE"; chmod 0600 "$URNETWORK_JWT_FILE"
+  if command -v setfacl >/dev/null 2>&1; then
+    setfacl -m "u:$URNETWORK_USER:r" "$URNETWORK_JWT_FILE" \
+      || warn 'Unable to grant the service user read access to the JWT via ACL'
+  else
+    chgrp "$URNETWORK_USER" "$URNETWORK_JWT_FILE"; chmod 0640 "$URNETWORK_JWT_FILE"
+    warn 'setfacl is unavailable; JWT is group-readable by the service user only'
+  fi
+
+  local share_flag=0
+  [[ $share == share ]] && share_flag=1
+  cat > "$URNETWORK_CONFIG" <<CFG
+SHARE=$share_flag
+ROUTING=0
+COUNTRY=$URNETWORK_COUNTRY
+REGION=$URNETWORK_REGION
+CITY=$URNETWORK_CITY
+PROVIDER_ID=$URNETWORK_PROVIDER_ID
+SOCKS_ADDR=$URNETWORK_SOCKS
+MAX_MEMORY=$URNETWORK_MAX_MEMORY
+NO_PORT_MAPPING=$URNETWORK_NO_PORT_MAPPING
+API_URL=$URNETWORK_API_URL
+PLATFORM_URL=$URNETWORK_PLATFORM_URL
+API_HOSTS="$URNETWORK_API_HOSTS"
+CFG
+  chown root:root "$URNETWORK_CONFIG"; chmod 0644 "$URNETWORK_CONFIG"
+
+  cat > "$URNETWORK_DIR/start.sh" <<WRAPPER
+#!/usr/bin/env bash
+set -Eeuo pipefail
+ROOT=$URNETWORK_DIR
+ETC=$URNETWORK_ETC
+PROFILE=$URNETWORK_PROFILE_DIR
+LOG=$URNETWORK_LOG_DIR
+export HOME="\$PROFILE"
+mkdir -p "\$PROFILE" "\$LOG"
+cd "\$ROOT"
+SHARE=0
+ROUTING=0
+if [[ -f "\$ETC/config" ]]; then source "\$ETC/config"; fi
+export JWT="\$(cat "\$ETC/jwt")"
+if [[ -z "\$JWT" ]]; then echo 'ZDT_ERROR=URnetwork JWT is empty' >&2; exit 1; fi
+mkdir -p "\$PROFILE/.urnetwork"
+printf '%s\n' "\$JWT" > "\$PROFILE/.urnetwork/jwt"
+chmod 0600 "\$PROFILE/.urnetwork/jwt"
+provider_flags=()
+if [[ ! -f "\$PROFILE/.urnetwork/.provider.jwt" ]]; then
+  provider_flags+=(--allow-client-registration)
+fi
+provider_flags+=(--max-memory "\${MAX_MEMORY:-$URNETWORK_MAX_MEMORY}")
+if [[ "\${NO_PORT_MAPPING:-$URNETWORK_NO_PORT_MAPPING}" == 1 ]]; then
+  provider_flags+=(--no-port-mapping)
+fi
+pids=()
+cleanup() {
+  trap - TERM INT EXIT
+  for pid in "\${pids[@]}"; do kill "\$pid" 2>/dev/null || true; done
+  wait 2>/dev/null || true
+}
+trap cleanup TERM INT EXIT
+proxy_flags=(--addr "\${SOCKS_ADDR:-$URNETWORK_SOCKS}" --country "\${COUNTRY:-$URNETWORK_COUNTRY}" --api-url "\${API_URL:-$URNETWORK_API_URL}" --platform-url "\${PLATFORM_URL:-$URNETWORK_PLATFORM_URL}")
+if [[ -n "\${REGION:-}" ]]; then proxy_flags+=(--region "\$REGION"); fi
+if [[ -n "\${CITY:-}" ]]; then proxy_flags+=(--city "\$CITY"); fi
+if [[ -n "\${PROVIDER_ID:-}" ]]; then proxy_flags+=(--provider-id "\$PROVIDER_ID"); fi
+nohup ./proxy-socks "\${proxy_flags[@]}" >>"\$LOG/proxy-socks.log" 2>&1 &
+pids+=(\$!)
+if [[ "\${SHARE:-0}" == 1 && -x ./provider ]]; then
+  nohup ./provider start "\${provider_flags[@]}" >>"\$LOG/provider.log" 2>&1 &
+  pids+=(\$!)
+fi
+if [[ "\${ROUTING:-0}" == 1 && -x ./tun2socks ]]; then
+  nohup ./tun2socks --device $URNETWORK_TUN --proxy "socks5://\${SOCKS_ADDR:-$URNETWORK_SOCKS}" --tun-post-up "sh -c 'ip addr add $URNETWORK_TUN_ADDR dev $URNETWORK_TUN && ip link set $URNETWORK_TUN up'" >>"\$LOG/tun2socks.log" 2>&1 &
+  pids+=(\$!)
+fi
+set +e
+wait -n "\${pids[@]}"
+status=\$?
+set -e
+exit "\$status"
+WRAPPER
+  chmod 0755 "$URNETWORK_DIR/start.sh"
+
+  cat > "$SYSTEMD_DIR/$URNETWORK_UNIT" <<UNIT
+[Unit]
+Description=ZDT-D URnetwork service
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=simple
+User=$URNETWORK_USER
+WorkingDirectory=$URNETWORK_DIR
+Environment=HOME=$URNETWORK_PROFILE_DIR
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+ExecStart=$URNETWORK_DIR/start.sh
+Restart=on-failure
+RestartSec=3
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+  printf '%s\n' "$URNETWORK_VERSION" > "$ZDT_STATE/services/urnetwork.version"
+  stage 'Starting service'
+  run_visible systemctl daemon-reload
+  run_visible systemctl enable "$URNETWORK_UNIT"
+  run_visible systemctl restart "$URNETWORK_UNIT"
+  unit_is_active "$URNETWORK_UNIT" || {
+    journalctl -u "$URNETWORK_UNIT" -n 50 --no-pager >&2 || true
+    die 'URnetwork service failed to start'
+  }
+  info "URnetwork service installed (share=$share, bundle=$URNETWORK_VERSION)"
+}
+
+remove_urnetwork_exit_rules() {
+  command -v ip >/dev/null 2>&1 || return 0
+  ip rule del fwmark "$URNETWORK_FWMARK" lookup main pref 100 2>/dev/null || true
+  ip rule del from all lookup "$URNETWORK_TABLE_ID" pref 200 2>/dev/null || true
+  ip route del default dev "$URNETWORK_TUN" table "$URNETWORK_TABLE_ID" 2>/dev/null || true
+  if command -v iptables >/dev/null 2>&1; then
+    while iptables -w 5 -t mangle -D OUTPUT -j "$URNETWORK_MANGLE_CHAIN" 2>/dev/null; do :; done
+    iptables -w 5 -t mangle -F "$URNETWORK_MANGLE_CHAIN" 2>/dev/null || true
+    iptables -w 5 -t mangle -X "$URNETWORK_MANGLE_CHAIN" 2>/dev/null || true
+  fi
+  return 0
+}
+
+remove_urnetwork_rt_table_entry() {
+  local rt=/etc/iproute2/rt_tables
+  [[ -f $rt ]] || return 0
+  ip rule list 2>/dev/null | grep -Eq "(^|[^0-9])${URNETWORK_TABLE_ID}([^0-9]|$)|${URNETWORK_TABLE}" && return 0
+  ip route show table "$URNETWORK_TABLE_ID" 2>/dev/null | grep -q . && return 0
+  sed -i -E "/^[[:space:]]*${URNETWORK_TABLE_ID}[[:space:]]+${URNETWORK_TABLE}([[:space:]]|$)/d" "$rt"
+}
+
+snapshot_urnetwork_exit_state() {
+  local dir=$1
+  mkdir -p "$dir"
+  ip rule list > "$dir/ip-rule.list" 2>/dev/null || true
+  ip route show table "$URNETWORK_TABLE_ID" > "$dir/ip-route.list" 2>/dev/null || true
+  iptables-save -t mangle > "$dir/mangle.txt" 2>/dev/null || true
+  cp -f "$URNETWORK_CONFIG" "$dir/config" 2>/dev/null || true
+  cp -f "$SYSTEMD_DIR/$URNETWORK_UNIT" "$dir/unit" 2>/dev/null || true
+  cp -f /etc/iproute2/rt_tables "$dir/rt_tables" 2>/dev/null || true
+}
+
+restore_urnetwork_exit_state() {
+  local dir=$1 line
+  remove_urnetwork_exit_rules || true
+  if [[ -f $dir/ip-route.list ]]; then
+    while IFS= read -r line; do
+      [[ $line == default* ]] || continue
+      ip route add $line table "$URNETWORK_TABLE_ID" 2>/dev/null || true
+    done < "$dir/ip-route.list"
+  fi
+  if [[ -s $dir/mangle.txt ]]; then
+    iptables-restore --table mangle < "$dir/mangle.txt" 2>/dev/null || true
+  fi
+  [[ -f $dir/config ]] && { cp -f "$dir/config" "$URNETWORK_CONFIG"; chmod 0644 "$URNETWORK_CONFIG"; }
+  [[ -f $dir/unit ]] && cp -f "$dir/unit" "$SYSTEMD_DIR/$URNETWORK_UNIT"
+  [[ -f $dir/rt_tables ]] && cp -f "$dir/rt_tables" /etc/iproute2/rt_tables
+  urnetwork_config_set ROUTING 0
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl restart "$URNETWORK_UNIT" >/dev/null 2>&1 || true
+}
+
+apply_urnetwork_exit_rules() {
+  local backup=$1
+  # Run in a subshell with its own errexit: this helper is invoked from an
+  # `if ! ...` test, where the caller's errexit is temporarily disabled.
+  (
+    trap - ERR
+    set -Eeuo pipefail
+    local rt=/etc/iproute2/rt_tables host ip port i
+    local mark=( -j MARK --set-mark "$URNETWORK_FWMARK" )
+    # `die` only returns 1 and does not stop this subshell when the caller uses
+    # `if ! ...`. Fail explicitly so rollback actually runs on errors.
+    fail() { printf 'ZDT_ERROR=%s\n' "$*" >&2; exit 1; }
+    mkdir -p /etc/iproute2
+    [[ -f $rt ]] || : > "$rt"
+    if grep -Eq "^[[:space:]]*${URNETWORK_TABLE_ID}[[:space:]]+" "$rt"; then
+      grep -Eq "^[[:space:]]*${URNETWORK_TABLE_ID}[[:space:]]+${URNETWORK_TABLE}([[:space:]]|$)" "$rt" \
+        || fail "Route table id $URNETWORK_TABLE_ID is already used by another table"
+    elif grep -Eq "^[[:space:]]*${URNETWORK_TABLE}([[:space:]]|$)" "$rt"; then
+      fail "Route table $URNETWORK_TABLE already exists with a different id"
+    else
+      printf '\n%s\t%s\n' "$URNETWORK_TABLE_ID" "$URNETWORK_TABLE" >> "$rt"
+    fi
+
+    urnetwork_config_set ROUTING 1
+    # Clear stale rules from an interrupted previous attempt so `ip rule add`
+    # does not fail with "File exists".
+    remove_urnetwork_exit_rules || true
+    # A stale TUN from a previous restart can satisfy the wait loop below and
+    # then disappear, taking the default route with it. Remove it first.
+    ip link del "$URNETWORK_TUN" 2>/dev/null || true
+    run_visible systemctl daemon-reload
+    run_visible systemctl restart "$URNETWORK_UNIT"
+    for ((i=0; i<30; i++)); do
+      ip link show "$URNETWORK_TUN" >/dev/null 2>&1 && break
+      sleep 0.5
+    done
+    ip link show "$URNETWORK_TUN" >/dev/null 2>&1 || fail "TUN device $URNETWORK_TUN did not appear"
+
+    sleep 2
+    ip route replace default dev "$URNETWORK_TUN" table "$URNETWORK_TABLE" || fail 'Failed to install URnetwork exit route'
+    ip route show table "$URNETWORK_TABLE" | grep -q '^default' || fail 'URnetwork exit route was not installed'
+    ip rule add fwmark "$URNETWORK_FWMARK" lookup main pref 100 || fail 'Failed to add URnetwork bypass rule'
+    ip rule add from all lookup "$URNETWORK_TABLE" pref 200 || fail 'Failed to add URnetwork exit rule'
+
+    iptables -w 5 -t mangle -N "$URNETWORK_MANGLE_CHAIN" 2>/dev/null || true
+    iptables -w 5 -t mangle -F "$URNETWORK_MANGLE_CHAIN"
+    iptables -w 5 -t mangle -D OUTPUT -j "$URNETWORK_MANGLE_CHAIN" 2>/dev/null || true
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -m owner --uid-owner "$URNETWORK_USER" "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p tcp --sport 22 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p udp --sport 22 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p tcp --dport 53 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p udp --dport 53 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p tcp --dport 80 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -d 127.0.0.0/8 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -d 169.254.169.254/32 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -d 169.254.0.0/16 "${mark[@]}"
+    iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -d 224.0.0.0/4 "${mark[@]}"
+    for host in $(urnetwork_hosts); do
+      while read -r ip _; do
+        [[ $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && $ip != 0.0.0.0 ]] || continue
+        iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -d "$ip/32" "${mark[@]}"
+      done < <(getent ahostsv4 "$host" 2>/dev/null | awk '{print $1}' | sort -u)
+    done
+    while read -r port; do
+      valid_port "$port" || continue
+      iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p tcp --sport "$port" "${mark[@]}"
+      iptables -w 5 -t mangle -A "$URNETWORK_MANGLE_CHAIN" -p udp --sport "$port" "${mark[@]}"
+    done < <({ ss -H -ltnup; ss -H -lnup; } 2>/dev/null \
+      | awk '$6 ~ /(zdt|openvpn|xray|hysteria|dnscrypt|wireproxy)/ {n=split($4,a,":"); if (n>1) print a[n]}' \
+      | grep -E '^[0-9]+$' | sort -un | head -200)
+    iptables -w 5 -t mangle -I OUTPUT 1 -j "$URNETWORK_MANGLE_CHAIN" || fail 'Failed to install URnetwork mangle chain'
+    info "Exit bypass rules saved in $backup"
+  )
+}
+
+enable_urnetwork_exit() {
+  service_installed urnetwork || die 'URnetwork is not installed'
+  command -v ip >/dev/null 2>&1 || die 'iproute2 is required for full exit routing'
+  command -v iptables >/dev/null 2>&1 || die 'iptables is required for full exit routing'
+  stage 'Configuring full exit routing'
+  local backup="$ZDT_BACKUP/urnetwork-exit-$(date +%Y%m%d_%H%M%S)_$RANDOM"
+  mkdir -p "$backup"
+  info "Exit routing backup: $backup"
+  snapshot_urnetwork_exit_state "$backup"
+  if ! apply_urnetwork_exit_rules "$backup"; then
+    printf 'ZDT_ROLLBACK=started\n'
+    restore_urnetwork_exit_state "$backup"
+    printf 'ZDT_ROLLBACK=completed\n'
+    die 'Failed to configure URnetwork exit routing; previous state restored'
+  fi
+  local probe='' i
+  for ((i=0; i<15; i++)); do
+    probe=$(curl -fsS --max-time 4 --socks5-hostname "$URNETWORK_SOCKS" "https://api.ipify.org" 2>/dev/null || true)
+    [[ -n $probe ]] && break
+    sleep 2
+  done
+  if [[ -z $probe ]]; then
+    printf 'ZDT_ROLLBACK=started\n'
+    restore_urnetwork_exit_state "$backup"
+    printf 'ZDT_ROLLBACK=completed\n'
+    die 'URnetwork exit is not connected; previous state restored'
+  fi
+  printf 'ZDT_EXIT=1\n'
+  printf 'ZDT_EXIT_MODE=full\n'
+  printf 'ZDT_EXIT_TABLE=%s\n' "$URNETWORK_TABLE"
+  printf 'ZDT_EXIT_FWMARK=%s\n' "$URNETWORK_FWMARK"
+  printf 'ZDT_EXIT_TUN=%s\n' "$URNETWORK_TUN"
+  printf 'ZDT_EXIT_BACKUP=%s\n' "$backup"
+  info 'URnetwork full exit routing is active'
+}
+
+disable_urnetwork_exit() {
+  service_installed urnetwork || die 'URnetwork is not installed'
+  stage 'Disabling URnetwork full exit routing'
+  remove_urnetwork_exit_rules || true
+  remove_urnetwork_rt_table_entry || true
+  urnetwork_config_set ROUTING 0
+  run_visible systemctl daemon-reload
+  run_visible systemctl restart "$URNETWORK_UNIT"
+  printf 'ZDT_EXIT=0\n'
+  printf 'ZDT_EXIT_MODE=off\n'
+  info 'URnetwork full exit routing disabled'
+}
+
+check_urnetwork_exit() {
+  local ip='' payload='' info='' country='' code=''
+  urnetwork_exit_disconnected() {
+    printf 'ZDT_EXIT=0\nZDT_EXIT_IP=\nZDT_EXIT_COUNTRY=\nZDT_EXIT_COUNTRY_CODE=\n'
+  }
+  if ! service_installed urnetwork || ! unit_is_active "$URNETWORK_UNIT"; then
+    urnetwork_exit_disconnected
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || { urnetwork_exit_disconnected; return 0; }
+  ip=$(curl -fsS --max-time 5 --socks5-hostname "$URNETWORK_SOCKS" "https://api.ipify.org" 2>/dev/null || true)
+  ip=$(printf '%s' "$ip" | tr -d '[:space:]')
+  if [[ ! $ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    urnetwork_exit_disconnected
+    return 0
+  fi
+  payload=$(curl -fsS --max-time 5 --socks5-hostname "$URNETWORK_SOCKS" "https://api.ipify.org/my-ip-info" 2>/dev/null || true)
+  if command -v python3 >/dev/null 2>&1; then
+    info=$(URNETWORK_INFO_PAYLOAD="$payload" python3 - <<'PY' 2>/dev/null || true
+import json,os
+raw=os.environ.get('URNETWORK_INFO_PAYLOAD','')
+try: data=json.loads(raw)
+except Exception: data={}
+def walk(obj):
+    if isinstance(obj,dict):
+        yield obj
+        for value in obj.values():
+            yield from walk(value)
+    elif isinstance(obj,list):
+        for value in obj:
+            yield from walk(value)
+name=''
+code=''
+for item in walk(data):
+    if not name:
+        for key in ('country_name','countryName'):
+            value=item.get(key)
+            if isinstance(value,str) and value.strip():
+                name=value.strip(); break
+    if not code:
+        for key in ('country_code','countryCode','code'):
+            value=item.get(key)
+            if isinstance(value,str) and value.strip():
+                code=value.strip(); break
+    if not code:
+        value=item.get('country')
+        if isinstance(value,str) and value.strip():
+            value=value.strip()
+            if len(value)==2 and value.isalpha(): code=value.upper()
+            elif not name: name=value
+if not name: name=code
+print(name+'|'+code)
+PY
+)
+  else
+    country=$(printf '%s' "$payload" | grep -oE '"(country_name|countryName)"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed -E 's/.*:[[:space:]]*"([^"]+)"/\1/' || true)
+    code=$(printf '%s' "$payload" | grep -oE '"(country_code|countryCode|code)"[[:space:]]*:[[:space:]]*"[^"]+"' | head -1 | sed -E 's/.*:[[:space:]]*"([^"]+)"/\1/' || true)
+    info="$country|$code"
+  fi
+  info=$(printf '%s' "$info" | tr -d '\r\n')
+  if [[ $info == *'|'* ]]; then
+    country=${info%%|*}
+    code=${info#*|}
+  else
+    country=$info
+    code=''
+  fi
+  printf 'ZDT_EXIT=1\n'
+  printf 'ZDT_EXIT_IP=%s\n' "$ip"
+  printf 'ZDT_EXIT_COUNTRY=%s\n' "$country"
+  printf 'ZDT_EXIT_COUNTRY_CODE=%s\n' "$code"
+}
+
+# ---------------------------------------------------------------------------
+# URnetwork exit-picker data commands
+# ---------------------------------------------------------------------------
+
+# The service config may override the built-in API base URL.
+urnetwork_api_base() {
+  local configured
+  configured=$(urnetwork_config_get API_URL 2>/dev/null || true)
+  printf '%s\n' "${configured:-$URNETWORK_API_URL}"
+}
+
+urnetwork_jwt() {
+  local jwt
+  [[ -r $URNETWORK_JWT_FILE ]] || { printf 'ZDT_ERROR=URnetwork JWT file is not readable\n' >&2; return 1; }
+  jwt=$(tr -d '[:space:]' < "$URNETWORK_JWT_FILE" 2>/dev/null || true)
+  [[ -n $jwt ]] || { printf 'ZDT_ERROR=URnetwork JWT is empty\n' >&2; return 1; }
+  # A JWT only uses base64url characters and dot separators. Reject anything
+  # else so it cannot break out of the quoted curl config value below.
+  [[ $jwt =~ ^[A-Za-z0-9_.=-]+$ ]] || { printf 'ZDT_ERROR=URnetwork JWT has an unexpected format\n' >&2; return 1; }
+  printf '%s\n' "$jwt"
+}
+
+# Authenticated API request. The JWT is placed in a 0600 curl config file
+# rather than on the command line, so it is not visible in process listings and
+# is never printed. stderr carries ZDT_ERROR=...; stdout carries the response.
+# Usage: urnetwork_api_request GET|POST /path [json-payload]
+urnetwork_api_request() {
+  local method=$1 endpoint=$2 payload=${3:-}
+  local base jwt tmp cfg body code rc=0
+  base=$(urnetwork_api_base)
+  if ! jwt=$(urnetwork_jwt); then return 1; fi
+  tmp=$(mktemp -d) || { printf 'ZDT_ERROR=Unable to create a temporary directory\n' >&2; return 1; }
+  (
+    trap - ERR
+    set -Eeuo pipefail
+    trap 'rm -rf "$tmp"' EXIT
+    cfg="$tmp/curl.conf"
+    body="$tmp/body"
+    : > "$body"
+    cat > "$cfg" <<CFG
+header = "Authorization: Bearer $jwt"
+header = "Content-Type: application/json"
+CFG
+    chmod 0600 "$cfg"
+    args=( -sS --max-time 15 --retry 1 --config "$cfg" -X "$method" -o "$body" -w '%{http_code}' )
+    if [[ -n $payload ]]; then
+      printf '%s' "$payload" > "$tmp/payload"
+      args+=( --data-binary @"$tmp/payload" )
+    fi
+    code=$(curl "${args[@]}" "$base$endpoint" 2>"$tmp/curl.error") || rc=$?
+    if (( rc != 0 )); then
+      printf 'ZDT_ERROR=URnetwork API request failed (curl exit %s)\n' "$rc" >&2
+      exit 1
+    fi
+    if [[ ! $code =~ ^2[0-9][0-9]$ ]]; then
+      printf 'ZDT_ERROR=URnetwork API returned HTTP %s\n' "$code" >&2
+      exit 1
+    fi
+    cat "$body"
+  )
+}
+
+# ZDT_LOCATIONS_FILTER=country keeps only country rows; all keeps every type.
+zdt_parse_locations() {
+  local payload=$1 filter=${2:-all} lines
+  if ! lines=$(ZDT_LOCATIONS_PAYLOAD="$payload" ZDT_LOCATIONS_FILTER="$filter" python3 - <<'PY'
+import json, os, sys
+
+def fail(message):
+    sys.stderr.write('ZDT_ERROR=' + message.replace('\n', ' ').replace('|', ' ') + '\n')
+    raise SystemExit(1)
+
+def clean(value, limit):
+    if value is None:
+        return ''
+    # Collapse whitespace (including newlines) and remove field separators.
+    return ' '.join(str(value).split()).replace('|', ' ')[:limit]
+
+try:
+    data = json.loads(os.environ.get('ZDT_LOCATIONS_PAYLOAD', ''))
+except Exception:
+    fail('Unable to parse URnetwork provider-locations response')
+if not isinstance(data, dict) or not isinstance(data.get('locations'), list):
+    fail('Unexpected URnetwork provider-locations response')
+country_only = os.environ.get('ZDT_LOCATIONS_FILTER') == 'country'
+for item in data['locations']:
+    if not isinstance(item, dict):
+        continue
+    if country_only and item.get('location_type') != 'country':
+        continue
+    location_id = clean(item.get('location_id'), 64)
+    if not location_id:
+        continue
+    name = clean(item.get('name'), 128)
+    code = clean(item.get('country_code'), 16)
+    count = clean(item.get('provider_count'), 16)
+    print('ZDT_LOCATION=' + location_id + '|' + name + '|' + code + '|' + count)
+PY
+  ); then
+    return 1
+  fi
+  if [[ -n $lines ]]; then printf '%s\n' "$lines"; fi
+}
+
+zdt_parse_providers() {
+  local payload=$1 lines
+  if ! lines=$(ZDT_PROVIDERS_PAYLOAD="$payload" python3 - <<'PY'
+import json, os, sys
+
+def fail(message):
+    sys.stderr.write('ZDT_ERROR=' + message.replace('\n', ' ') + '\n')
+    raise SystemExit(1)
+
+try:
+    data = json.loads(os.environ.get('ZDT_PROVIDERS_PAYLOAD', ''))
+except Exception:
+    fail('Unable to parse URnetwork find-providers response')
+if not isinstance(data, dict) or not isinstance(data.get('client_ids'), list):
+    fail('Unexpected URnetwork find-providers response')
+for client_id in data['client_ids']:
+    value = '' if client_id is None else ' '.join(str(client_id).split()).replace('|', ' ')[:128]
+    if value:
+        # Name and country are not part of this API response yet.
+        print('ZDT_PROVIDER=' + value + '||')
+PY
+  ); then
+    return 1
+  fi
+  if [[ -n $lines ]]; then printf '%s\n' "$lines"; fi
+}
+
+list_countries() {
+  local body
+  if ! body=$(urnetwork_api_request GET /network/provider-locations); then return 1; fi
+  zdt_parse_locations "$body" country
+}
+
+list_locations() {
+  local query=$1 payload body
+  [[ -n $query ]] || { printf 'ZDT_ERROR=A search query is required\n' >&2; return 1; }
+  ((${#query} <= 256)) || { printf 'ZDT_ERROR=Search query is too long (maximum 256 characters)\n' >&2; return 1; }
+  [[ $query != *$'\n'* && $query != *$'\r'* ]] || { printf 'ZDT_ERROR=Search query must not contain newlines\n' >&2; return 1; }
+  if ! payload=$(python3 - "$query" <<'PY'
+import json, sys
+print(json.dumps({'query': sys.argv[1]}, separators=(',', ':')))
+PY
+  ); then printf 'ZDT_ERROR=Unable to encode search query\n' >&2; return 1; fi
+  if ! body=$(urnetwork_api_request POST /network/find-provider-locations "$payload"); then return 1; fi
+  zdt_parse_locations "$body" all
+}
+
+list_providers() {
+  local location_id=$1 payload body
+  # UUID and other location ids are alphanumerics/dashes, at most 64 chars.
+  [[ $location_id =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,63}$ ]] || { printf 'ZDT_ERROR=Invalid location identifier\n' >&2; return 1; }
+  if ! payload=$(python3 - "$location_id" <<'PY'
+import json, sys
+print(json.dumps({'location_id': sys.argv[1], 'count': 20}, separators=(',', ':')))
+PY
+  ); then printf 'ZDT_ERROR=Unable to encode location identifier\n' >&2; return 1; fi
+  if ! body=$(urnetwork_api_request POST /network/find-providers "$payload"); then return 1; fi
+  zdt_parse_providers "$body"
+}
+
+# Data commands have no transaction stage; keep their error output limited to
+# the ZDT_ERROR line emitted by the command itself.
+run_data_command() {
+  local rc=0
+  trap - ERR
+  "$@" || rc=$?
+  return "$rc"
 }
 
 install_openvpn() {
@@ -1556,11 +2277,12 @@ service_active() {
     xray) has_active_profile_unit 'zdt-xray-*.service' ;;
     hysteria2) has_active_profile_unit 'zdt-hysteria2-*.service' ;;
     wireproxy) has_active_profile_unit 'wg-quick@zdtwg*.service' ;;
+    urnetwork) unit_is_active "$URNETWORK_UNIT" ;;
   esac
 }
 inventory() {
   local k version active installed
-  for k in dnscrypt openvpn xray hysteria2 wireproxy; do
+  for k in dnscrypt openvpn xray hysteria2 wireproxy urnetwork; do
     installed=0; active=0; version=''
     service_installed "$k" && installed=1
     service_active "$k" && active=1 || true
@@ -1689,6 +2411,7 @@ client_traffic_lines() {
     wireproxy) wireproxy_traffic_lines "$profile" || true ;;
     xray) xray_traffic_lines "$profile" || true ;;
     hysteria2) hysteria2_traffic_lines "$profile" || true ;;
+    urnetwork) : ;;  # URnetwork has no per-profile traffic counters
   esac
 }
 
@@ -1705,6 +2428,7 @@ list_profiles() {
       xray) unit="zdt-xray-$ID.service" ;;
       hysteria2) unit="zdt-hysteria2-$ID.service" ;;
       wireproxy) unit="wg-quick@$IFACE.service" ;;
+      urnetwork) continue ;;  # URnetwork is a single service without profiles
       *) continue ;;
     esac
     unit_is_active "$unit" && active=1 || true
@@ -1804,6 +2528,7 @@ with open(file,'w',encoding='utf-8') as h:
     json.dump({'server':host+':'+port,'auth':user+':'+pwd,'tls':{'sni':sni,'insecure':True,'pinSHA256':pin}},h,indent=2)
 PY
       mime='application/json' ;;
+    urnetwork) die 'Configurations are not supported for this service' ;;
     *) die 'Configurations are not supported for this service' ;;
   esac
   [[ -f $file ]] || die 'Generated configuration is missing'
@@ -1833,6 +2558,7 @@ delete_profile() {
       run_visible systemctl disable --now "zdt-hysteria2-$profile.service" || true; run_visible rm -f "$SYSTEMD_DIR/zdt-hysteria2-$profile.service" ;;
     wireproxy)
       run_visible systemctl disable --now "wg-quick@$IFACE.service" || true; run_visible rm -f "$WIREGUARD_DIR/$IFACE.conf" ;;
+    urnetwork) die 'Profiles are not supported for this service' ;;
     *) die 'Unknown profile service' ;;
   esac
   run_visible rm -rf "$dir"
@@ -1849,7 +2575,7 @@ remove_service() {
     info "$kind is not installed; nothing to remove"
     return 0
   fi
-  if [[ $kind != dnscrypt ]]; then
+  if [[ $kind != dnscrypt && $kind != urnetwork ]]; then
     for p in "$ZDT_STATE/profiles/$kind"/*; do [[ -d $p ]] && delete_profile "$kind" "$(basename "$p")"; done
   fi
   case "$kind" in
@@ -1868,6 +2594,13 @@ remove_service() {
       run_visible rm -rf "$ZDT_STATE/profiles/hysteria2"; run_visible rm -f "$ZDT_STATE/services/hysteria2.version" "$ZDT_ROOT/bin/hysteria" ;;
     wireproxy)
       run_visible rm -rf "$ZDT_STATE/profiles/wireproxy"; run_visible rm -f "$ZDT_STATE/services/wireproxy.version" ;;
+    urnetwork)
+      stage 'Removing URnetwork service and exit routing'
+      remove_urnetwork_exit_rules || true
+      run_visible systemctl disable --now "$URNETWORK_UNIT" || true
+      run_visible rm -f "$SYSTEMD_DIR/$URNETWORK_UNIT" "$ZDT_STATE/services/urnetwork.version"
+      run_visible rm -rf "$URNETWORK_ETC" "$URNETWORK_PROFILE_DIR" "$URNETWORK_DIR" "$URNETWORK_LOG_DIR"
+      info 'URnetwork service removed' ;;
     *) die 'Unknown service' ;;
   esac
   restore_ip_forward_if_unused
@@ -1888,6 +2621,7 @@ restart_service() {
     xray) [[ -n $profile ]] || die 'Profile is required'; rebuild_xray "$profile" ;;
     hysteria2) [[ -n $profile ]] || die 'Profile is required'; rebuild_hysteria2 "$profile" ;;
     wireproxy) [[ -n $profile ]] || die 'Profile is required'; load_meta wireproxy "$profile"; run_visible systemctl restart "wg-quick@$IFACE.service" ;;
+    urnetwork) run_visible systemctl restart "$URNETWORK_UNIT" ;;
     *) die 'Unknown service' ;;
   esac
   info "$kind restart completed"
@@ -1907,6 +2641,7 @@ show_logs() {
     xray) unit="zdt-xray-$profile.service" ;;
     hysteria2) unit="zdt-hysteria2-$profile.service" ;;
     wireproxy) load_meta wireproxy "$profile"; unit="wg-quick@$IFACE.service" ;;
+    urnetwork) unit="$URNETWORK_UNIT" ;;
     *) die 'Unknown service' ;;
   esac
   journalctl -u "$unit" -n 150 --no-pager
@@ -1919,16 +2654,25 @@ main() {
     check-platform) check_platform ;;
     inventory) inventory ;;
     install)
-      check_platform; local kind=${1:?service required} variant=${2:-normal}
+      check_platform; local kind=${1:?service required} variant=${2:-}
       case "$kind" in
         dnscrypt) with_tx install_dnscrypt ;;
-        openvpn) with_tx install_openvpn "$variant" ;;
+        openvpn) with_tx install_openvpn "${variant:-normal}" ;;
         xray) with_tx install_xray ;;
         hysteria2) with_tx install_hysteria2 ;;
         wireproxy) with_tx install_wireproxy ;;
+        urnetwork) with_tx install_urnetwork "${variant:-noshare}" ;;
         *) die 'Unknown service' ;;
       esac ;;
     remove) with_tx remove_service "${1:?service required}" ;;
+    enable-exit) enable_urnetwork_exit ;;
+    disable-exit) disable_urnetwork_exit ;;
+    check-exit) check_urnetwork_exit ;;
+    list-countries) run_data_command list_countries ;;
+    list-providers) run_data_command list_providers "${1:?location id required}" ;;
+    list-locations) run_data_command list_locations "${1:?query required}" ;;
+    get-settings) get_urnetwork_settings ;;
+    set-settings) set_urnetwork_settings "$@" ;;
     list-profiles) list_profiles "${1:?service required}" ;;
     create-profile)
       check_platform

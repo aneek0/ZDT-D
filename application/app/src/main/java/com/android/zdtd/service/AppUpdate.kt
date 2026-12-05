@@ -52,11 +52,13 @@ data class AppUpdateUiState(
   val hotspotProfile: String = "",
   val hotspotT2sTarget: String = "",
   val hotspotT2sSingboxProfile: String = "",
+  val hotspotT2sSingboxLxProfile: String = "",
   val hotspotT2sWireproxyProfile: String = "",
   val hotspotT2sCaptureAll: Boolean = false,
   /** Captive authorization portal for hotspot clients (proxy mode). */
   val captivePortalEnabled: Boolean = false,
   val hotspotSingboxProfiles: List<ApiModels.SingBoxProfileChoice> = emptyList(),
+  val hotspotSingboxLxProfiles: List<ApiModels.SingBoxProfileChoice> = emptyList(),
   val hotspotWireproxyProfiles: List<ApiModels.SingBoxProfileChoice> = emptyList(),
   val hotspotProxyPrograms: List<ApiModels.Program> = emptyList(),
   val hotspotVpnPrograms: List<ApiModels.Program> = emptyList(),
@@ -111,7 +113,23 @@ data class AppUpdateUiState(
   val needsUnknownSourcesPermission: Boolean = false,
 
   val errorText: String? = null,
+  // ViewModel-session state, kept with the banner so refresh/dismiss are atomic.
+  internal val dismissedBannerVersionCode: Int? = null,
 )
+
+internal fun AppUpdateUiState.dismissApkUpdateBanner(): AppUpdateUiState = copy(
+  bannerVisible = false,
+  errorText = null,
+  dismissedBannerVersionCode = remoteVersionCode ?: 0, // Legacy cached update without a version code.
+)
+
+internal fun AppUpdateUiState.showAvailableApkUpdate(manual: Boolean = false): AppUpdateUiState {
+  val dismissal = dismissedBannerVersionCode.takeUnless { manual }
+  return copy(
+    bannerVisible = dismissal != (remoteVersionCode ?: 0),
+    dismissedBannerVersionCode = dismissal,
+  )
+}
 
 sealed class AppUpdateEvent {
   data class OpenUrl(val url: String) : AppUpdateEvent()

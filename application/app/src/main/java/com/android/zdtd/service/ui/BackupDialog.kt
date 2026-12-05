@@ -179,7 +179,7 @@ fun BackupDialog(
       onDismiss = { confirmRestore = null },
       onConfirm = {
         confirmRestore = null
-        actions.restoreBackup(item.name)
+        actions.restoreBackup(item.name, ignoreVersionCode = false)
       },
     )
   }

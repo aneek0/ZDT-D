@@ -5,15 +5,15 @@ use std::{
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use crate::{
     platform::android::{boot, selinux::SelinuxGuard},
     iptables::backup as iptables_backup,
     programs::components,
     programs::registry::{self as program, ProgramId},
-    programs::{amneziawg, byedpi, dnscrypt, myproxy, myprogram, nfqws::secondary as nfqws2, openvpn, operaproxy, tor, tgwsproxy, tun2socks, myvpn, mihomo, mieru},
-    programs::{singbox, singbox::lx as singbox_lx, wireproxy},
+    programs::{amneziawg, byedpi, dnscrypt, myproxy, myprogram, nfqws::secondary as nfqws2, openvpn, operaproxy, tor, tgwsproxy, tun2socks, myvpn, mihomo, mieru, urnetwork},
+    programs::{singbox, singbox::lx as singbox_lx, wireproxy, hysteria2},
     features::stats,
     settings,
     runtime::plan::RuntimePlan,
@@ -103,16 +103,22 @@ pub fn start_full() -> Result<()> {
     // Use one normalized API-settings snapshot for the coordinated startup stages.
     // Backend validation runs first because some readers may normalize/heal their files;
     // RuntimePlan is built afterwards so claims reflect that post-validation state.
+    let preflight_started = Instant::now();
     let startup_api_settings = settings::load_api_settings().unwrap_or_default();
     let mut start_plan_had_warning = validate_backend_start_plans_best_effort(&startup_api_settings);
     let runtime_plan = RuntimePlan::build_with_settings(startup_api_settings);
-    if let Err(e) = runtime_plan.validate_vpn_claims_unique() {
+    let vpn_claims = runtime_plan.validate_vpn_claims_unique();
+    if let Err(e) = &vpn_claims {
         start_plan_had_warning = true;
         log::warn!("start plan warning: vpn claims: {e:#}");
     }
     if start_plan_had_warning {
         mark_start_partial();
     }
+    log::info!(
+        "startup stage=settings-preflight elapsed_ms={} warning={start_plan_had_warning}",
+        preflight_started.elapsed().as_millis(),
+    );
 
     crate::logging::user_info("Подготовка: восстановление базовых iptables");
     // Restore baseline iptables before applying rules (prevents leftovers between starts).
@@ -183,7 +189,7 @@ pub fn start_full() -> Result<()> {
         .map(|(program, profile)| (program.to_string(), profile.to_string()));
     let vpn_expected = runtime_plan.vpn_expected();
     let mut vpn_profiles = Vec::new();
-    match runtime_plan.validate_vpn_claims_unique() {
+    match vpn_claims {
         Ok(()) => {
             // Preserve the exact engine order while reusing the one startup settings snapshot.
             // Engines that do not consult API settings keep their original entrypoints.
@@ -242,7 +248,19 @@ pub fn start_full() -> Result<()> {
                 "sing-box-lx: ошибка запуска, запуск продолжен",
                 singbox_lx::start_profiles_for_netd()
             );
-            if let Err(e) = crate::network::vpn::netd::start_profiles(vpn_profiles) {
+            start_netd_engine!(
+                "hysteria2 vpn",
+                "hysteria2: ошибка запуска, запуск продолжен",
+                hysteria2::start_profiles_for_netd()
+            );
+            let apply_started = Instant::now();
+            let netd_result = crate::network::vpn::netd::start_profiles(vpn_profiles);
+            log::info!(
+                "startup stage=vpn-netd-apply elapsed_ms={} ok={}",
+                apply_started.elapsed().as_millis(),
+                netd_result.is_ok(),
+            );
+            if let Err(e) = netd_result {
                 log::warn!("vpn_netd apply failed, continuing: {e:#}");
                 mark_start_partial();
                 if vpn_expected {
@@ -297,6 +315,11 @@ pub fn start_full() -> Result<()> {
     // Start it last to avoid interfering with other startup logic.
     start_best_effort(ProgramId::OperaProxy.canonical(), || {
         operaproxy::start_if_enabled_with_settings(runtime_plan.api_settings())
+    });
+
+    // URnetwork (local proxy-socks + optional provider, routed via t2s)
+    start_best_effort(ProgramId::Urnetwork.canonical(), || {
+        urnetwork::start_if_enabled()
     });
 
     crate::features::captive_portal::sync_from_settings_best_effort();
@@ -630,6 +653,17 @@ fn enabled_runtime_processes_look_complete() -> bool {
         }
     }
 
+    if urnetwork_enabled() && urnetwork::auth::is_authorized() {
+        expected_any = true;
+        if !urnetwork::is_running() {
+            log::info!("runtime adoption: urnetwork is enabled but process count is 0");
+            return false;
+        }
+    } else if urnetwork::is_installed() && urnetwork::is_running() {
+        log::info!("runtime adoption: refusing to adopt URnetwork without enabled authorization");
+        return false;
+    }
+
     if tgwsproxy_enabled() {
         expected_any = true;
         if !tgwsproxy::is_running() {
@@ -668,6 +702,10 @@ fn operaproxy_enabled() -> bool {
     simple_enabled_json(ProgramId::OperaProxy)
 }
 
+fn urnetwork_enabled() -> bool {
+    simple_enabled_json(ProgramId::Urnetwork)
+}
+
 fn tgwsproxy_enabled() -> bool {
     tgwsproxy::load_effective_enabled().map(|v| v.enabled).unwrap_or(false)
 }
@@ -688,6 +726,7 @@ fn actual_runtime_has_services() -> bool {
             || r.myprogram.count > 0
             || r.tor.count > 0
             || r.opera.opera.count > 0
+            || r.urnetwork.count > 0
             || r.dnscrypt.count > 0
             || r.openvpn.count > 0
             || r.amneziawg.count > 0
@@ -713,7 +752,9 @@ fn runtime_uses_iptables_paths() -> bool {
         || profile_program_has_routed_app_outputs(ProgramId::WireProxy)
         || profile_program_has_routed_app_outputs(ProgramId::SingBox)
         || profile_program_has_routed_app_outputs(ProgramId::SingBoxLx)
-        || (tor_enabled() && tor_has_routed_app_outputs());
+        || profile_program_has_routed_app_outputs(ProgramId::Hysteria2)
+        || (tor_enabled() && tor_has_routed_app_outputs())
+        || (urnetwork_enabled() && urnetwork::auth::is_authorized() && urnetwork_has_routed_app_outputs());
 
     match stats::collect_status() {
         Ok(r) => {
@@ -731,6 +772,13 @@ fn runtime_uses_iptables_paths() -> bool {
         }
         Err(_) => app_routing,
     }
+}
+
+fn urnetwork_has_routed_app_outputs() -> bool {
+    let root = program::working_program_root(ProgramId::Urnetwork).join("app/out");
+    ["user_program", "mobile_program", "wifi_program"]
+        .iter()
+        .any(|f| count_valid_uid_pairs_runtime(&root.join(f)) > 0)
 }
 
 fn tor_has_routed_app_outputs() -> bool {
@@ -909,6 +957,55 @@ where
     }
 }
 
+fn validate_independent_pair(
+    openvpn: impl FnOnce() -> Result<()>,
+    amneziawg: impl Fn() -> Result<()> + Sync,
+) -> (Result<()>, Result<()>) {
+    thread::scope(|scope| {
+        match thread::Builder::new().spawn_scoped(scope, &amneziawg) {
+            Ok(worker) => {
+                let openvpn = openvpn();
+                let amneziawg = worker.join().unwrap_or_else(|panic| panic::resume_unwind(panic));
+                (openvpn, amneziawg)
+            }
+            Err(e) => {
+                log::debug!("startup: parallel preflight unavailable, validating sequentially: {e}");
+                (openvpn(), amneziawg())
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod startup_preflight_tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn profile_preflights_overlap_and_keep_both_results_in_engine_order() {
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        // The worker must be able to report readiness before the caller returns;
+        // conversely the worker must not finish before the caller replies.
+        let reply_rx = std::sync::Mutex::new(reply_rx);
+        let wait = Duration::from_secs(3);
+        let (openvpn, amneziawg) = validate_independent_pair(
+            || {
+                ready_rx.recv_timeout(wait)?;
+                reply_tx.send(())?;
+                anyhow::bail!("openvpn config error")
+            },
+            || {
+                ready_tx.send(())?;
+                reply_rx.lock().unwrap().recv_timeout(wait)?;
+                anyhow::bail!("amneziawg config error")
+            },
+        );
+        assert_eq!(openvpn.unwrap_err().to_string(), "openvpn config error");
+        assert_eq!(amneziawg.unwrap_err().to_string(), "amneziawg config error");
+    }
+}
+
 fn validate_backend_start_plans_best_effort(api_settings: &settings::ApiSettings) -> bool {
     let mut had_warning = false;
 
@@ -923,8 +1020,14 @@ fn validate_backend_start_plans_best_effort(api_settings: &settings::ApiSettings
         }};
     }
 
-    validate_engine!(ProgramId::OpenVpn, openvpn::validate_start_plan_with_settings(api_settings));
-    validate_engine!(ProgramId::AmneziaWg, amneziawg::validate_start_plan_with_settings(api_settings));
+    // These validators only read or heal files within their own backend roots.
+    // Keep both ahead of RuntimePlan and preserve the order of their diagnostics.
+    let (openvpn_result, amneziawg_result) = validate_independent_pair(
+        || openvpn::validate_start_plan_with_settings(api_settings),
+        || amneziawg::validate_start_plan_with_settings(api_settings),
+    );
+    validate_engine!(ProgramId::OpenVpn, openvpn_result);
+    validate_engine!(ProgramId::AmneziaWg, amneziawg_result);
     validate_engine!(ProgramId::Tun2Socks, tun2socks::validate_start_plan());
     validate_engine!(ProgramId::MyVpn, myvpn::validate_start_plan());
     validate_engine!(ProgramId::Mihomo, mihomo::validate_start_plan_with_settings(api_settings));
@@ -961,6 +1064,7 @@ fn any_main_service_running(plan: &RuntimePlan) -> bool {
         ProgramId::MyProgram.canonical(),
         ProgramId::Tor.canonical(),
         ProgramId::OperaProxy.canonical(),
+        ProgramId::Urnetwork.canonical(),
     ];
     if dnscrypt_expected {
         wait_probe.push(ProgramId::DnsCrypt.canonical());
@@ -979,6 +1083,7 @@ fn any_main_service_running(plan: &RuntimePlan) -> bool {
                 || r.tor.count > 0
                 || r.opera.opera.count > 0
                 || (tgwsproxy_expected && tgwsproxy::is_running())
+                || r.urnetwork.count > 0
                 || (dnscrypt_expected && r.dnscrypt.count > 0)
                 || (openvpn_expected && openvpn::is_running())
                 || (amneziawg_expected && amneziawg::is_running())

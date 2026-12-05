@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::common::network::{
-    NETID_AMNEZIAWG, NETID_MIERU, NETID_MIHOMO, NETID_MYVPN,
+    NETID_AMNEZIAWG, NETID_HYSTERIA2, NETID_MIERU, NETID_MIHOMO, NETID_MYVPN,
     NETID_OPENVPN, NETID_SINGBOX, NETID_SINGBOX_LX, NETID_TUN2SOCKS,
 };
 
@@ -143,6 +143,14 @@ pub static PROGRAMS: &[ProgramDescriptor] = &[
         runtime_refresh: RuntimeRefreshKind::UidRoutingAndVpnNetd,
         capabilities: ProgramCapabilities::new(true, true, true, false, false), netid_range: Some(NETID_SINGBOX_LX),
         adjustable_port_base: None, process_name: Some("sing-box-lx"), aliases: &["singbox_lx", "sing_box_lx"],
+    },
+    ProgramDescriptor {
+        id: ProgramId::Hysteria2, canonical_id: "hysteria2", api_id: "hysteria2", display_name: "hysteria2",
+        working_dir: "hysteria2", state_file: "active.json", state_kind: StateKind::ProfilesActive,
+        profile_layout: ProfileLayout::ProfileDir, eager_profile_dir: true, app_list_layout: AppListLayout::ProfileDir,
+        runtime_refresh: RuntimeRefreshKind::UidRoutingAndVpnNetd,
+        capabilities: ProgramCapabilities::new(true, true, true, false, false), netid_range: Some(NETID_HYSTERIA2),
+        adjustable_port_base: None, process_name: Some("hysteria2"), aliases: &["hysteria-2", "hysteria_2"],
     },
     ProgramDescriptor {
         id: ProgramId::WireProxy, canonical_id: "wireproxy", api_id: "wireproxy", display_name: "wireproxy",

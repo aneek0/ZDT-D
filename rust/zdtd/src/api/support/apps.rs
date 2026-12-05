@@ -6,7 +6,7 @@ use crate::{common::apps::parse_package_set, settings};
 use super::fs::{read_text_or_empty, write_text_atomic};
 use super::super::cache::{collect_assignment_files, invalidate_assignment_cache};
 use crate::api::routes::programs::shared::{
-    amneziawg_profiles_root, mieru_profiles_root, mihomo_profiles_root,
+    amneziawg_profiles_root, hysteria2_profiles_root, mieru_profiles_root, mihomo_profiles_root,
     myprogram_profiles_root, myproxy_profiles_root, myvpn_profiles_root, openvpn_profiles_root,
     program_root, singbox_lx_profiles_root, singbox_profiles_root, tun2socks_profiles_root,
     wireproxy_profiles_root,
@@ -329,6 +329,28 @@ pub(in crate::api) fn collect_assignment_files_uncached() -> Vec<AppAssignmentFi
                 format!("/api/programs/mieru/profiles/{profile}/apps/user"),
             );
         }
+    }
+
+    let hysteria2_root = hysteria2_profiles_root();
+    if let Ok(rd) = fs::read_dir(&hysteria2_root) {
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_dir() { continue; }
+            let Some(profile) = path.file_name().and_then(|s| s.to_str()).map(|s| s.to_string()) else { continue; };
+            push_assignment_file(&mut out, "hysteria2", Some(profile.clone()), "user", path.join("app/uid/user_program"), format!("/api/programs/hysteria2/profiles/{profile}/apps/user"));
+        }
+    }
+
+    for kind in ["user", "mobile", "wifi"] {
+        let fname = match kind { "user" => "user_program", "mobile" => "mobile_program", "wifi" => "wifi_program", _ => continue };
+        push_assignment_file(
+            &mut out,
+            "urnetwork",
+            None,
+            kind,
+            program_root("urnetwork").join(format!("app/uid/{fname}")),
+            format!("/api/programs/urnetwork/apps/{kind}"),
+        );
     }
 
     out

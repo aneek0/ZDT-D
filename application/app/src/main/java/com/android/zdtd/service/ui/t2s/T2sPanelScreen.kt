@@ -1,5 +1,6 @@
 package com.android.zdtd.service.ui.t2s
 
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -33,11 +34,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.NetworkCheck
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -60,12 +62,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LongState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,24 +80,26 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.android.zdtd.service.R
 import com.android.zdtd.service.api.T2sApiClient
 import com.android.zdtd.service.api.T2sBackend
 import com.android.zdtd.service.api.T2sConnection
 import com.android.zdtd.service.api.T2sPollResult
 import com.android.zdtd.service.api.T2sPort
 import com.android.zdtd.service.api.T2sState
+import com.android.zdtd.service.ui.AdaptiveActionRow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.math.max
-
-private data class SpeedSample(val timeMs: Long, val downBps: Double, val upBps: Double, val active: Int)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -106,17 +113,17 @@ fun T2sPanelScreen(
   outerPadding: PaddingValues = PaddingValues(0.dp),
 ) {
   val snackHost = remember { SnackbarHostState() }
+  val lifecycle = LocalLifecycleOwner.current.lifecycle
   val coroutineScope = rememberCoroutineScope()
   val samples = remember { mutableStateListOf<SpeedSample>() }
   var selectedTab by remember { mutableIntStateOf(0) }
   var poll by remember { mutableStateOf<T2sPollResult?>(null) }
-  var lastState by remember { mutableStateOf<T2sState?>(null) }
-  var lastWallMs by remember { mutableStateOf(0L) }
+  var lastPollMs by remember { mutableLongStateOf(0L) }
   var downBps by remember { mutableStateOf(0.0) }
   var upBps by remember { mutableStateOf(0.0) }
   var errorText by remember { mutableStateOf<String?>(null) }
   var firstLoad by remember { mutableStateOf(true) }
-  var frameTimeMs by remember { mutableStateOf(System.currentTimeMillis()) }
+  val frameTimeMs = remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
   val chartDownBpsState = animateFloatAsState(
     targetValue = downBps.toFloat().coerceAtLeast(0f),
     animationSpec = tween(durationMillis = 900, easing = FastOutSlowInEasing),
@@ -137,52 +144,65 @@ fun T2sPanelScreen(
     coroutineScope.launch { snackHost.showSnackbar(message) }
   }
 
-  LaunchedEffect(port) {
-    var lastSampleMs = 0L
-    while (isActive) {
-      val now = System.currentTimeMillis()
-      frameTimeMs = now
-      if (!firstLoad && now - lastSampleMs >= 100L) {
-        samples += SpeedSample(
-          timeMs = now,
-          downBps = chartDownBpsState.value.toDouble(),
-          upBps = chartUpBpsState.value.toDouble(),
-          active = chartActiveState.value.toInt(),
-        )
-        lastSampleMs = now
-        val cutoff = now - 65_000L
-        while (samples.size > 2 && samples.first().timeMs < cutoff) samples.removeAt(0)
-      }
-      delay(16L)
-    }
-  }
-
-  LaunchedEffect(port) {
-    while (isActive) {
-      try {
-        val next = withContext(Dispatchers.IO) { client.poll() }
-        val now = System.currentTimeMillis()
-        val prev = lastState
-        if (prev != null && lastWallMs > 0L) {
-          val dt = ((now - lastWallMs).coerceAtLeast(250L)).toDouble() / 1000.0
-          downBps = ((next.state.bytesDown - prev.bytesDown).coerceAtLeast(0L)).toDouble() / dt
-          upBps = ((next.state.bytesUp - prev.bytesUp).coerceAtLeast(0L)).toDouble() / dt
+  LaunchedEffect(lifecycle, port, client) {
+    lifecycle.runT2sPanelWhileStarted(
+      sampleChart = {
+        var lastSampleMs = 0L
+        while (isActive) {
+          val now = SystemClock.elapsedRealtime()
+          frameTimeMs.longValue = now
+          if (lastPollMs > 0L && now - lastSampleMs >= 100L) {
+            samples += SpeedSample(
+              timeMs = now,
+              downBps = chartDownBpsState.value.toDouble(),
+              upBps = chartUpBpsState.value.toDouble(),
+              active = chartActiveState.value.toInt(),
+            )
+            lastSampleMs = now
+            val cutoff = now - 65_000L
+            while (samples.size > 2 && samples.first().timeMs < cutoff) samples.removeAt(0)
+          }
+          delay(16L)
         }
-        poll = next
-        lastState = next.state
-        lastWallMs = now
-        errorText = null
-        firstLoad = false
-        if (samples.isEmpty()) {
-          samples += SpeedSample(timeMs = now, downBps = downBps, upBps = upBps, active = next.state.activeConnections)
+      },
+      pollStats = {
+        var previous: T2sState? = null
+        try {
+          while (isActive) {
+            try {
+              val next = withContext(Dispatchers.IO) { client.poll() }
+              val now = SystemClock.elapsedRealtime()
+              val prev = previous
+              if (prev != null) {
+                val dt = ((now - lastPollMs).coerceAtLeast(250L)).toDouble() / 1000.0
+                downBps = ((next.state.bytesDown - prev.bytesDown).coerceAtLeast(0L)).toDouble() / dt
+                upBps = ((next.state.bytesUp - prev.bytesUp).coerceAtLeast(0L)).toDouble() / dt
+              } else {
+                downBps = 0.0
+                upBps = 0.0
+              }
+              poll = next
+              previous = next.state
+              lastPollMs = now
+              errorText = null
+              firstLoad = false
+              if (samples.isEmpty()) {
+                samples += SpeedSample(timeMs = now, downBps = downBps, upBps = upBps, active = next.state.activeConnections)
+              }
+              delay(next.suggestedIntervalMs.coerceAtLeast(next.minIntervalMs))
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (t: Throwable) {
+              errorText = t.message ?: "t2s API недоступен"
+              firstLoad = false
+              delay(1500L)
+            }
+          }
+        } finally {
+          lastPollMs = 0L
         }
-        delay(next.suggestedIntervalMs.coerceAtLeast(next.minIntervalMs))
-      } catch (t: Throwable) {
-        errorText = t.message ?: "t2s API недоступен"
-        firstLoad = false
-        delay(1500L)
-      }
-    }
+      },
+    )
   }
 
   val state = poll?.state ?: T2sState()
@@ -216,7 +236,7 @@ fun T2sPanelScreen(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
           ) {
-            IconButton(onClick = onClose) { Icon(Icons.Filled.ArrowBack, contentDescription = null) }
+            IconButton(onClick = onClose) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = stringResource(R.string.common_back)) }
             Column(Modifier.weight(1f)) {
               Text(title.ifBlank { "t2s" }, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
               Text(scope.ifBlank { "127.0.0.1:$port" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -262,9 +282,11 @@ fun T2sPanelScreen(
                 showSnack(if (ok) "Соединение закрыто" else "Не удалось закрыть соединение")
               }
             }
-            2 -> BackendsTab(commonModifier, state.backends, onAdd = { host, backendPort, user, pass ->
+            2 -> BackendsTab(commonModifier, state.backends, state.instance.proxyProtocol, onAdd = { host, backendPort, user, pass ->
               coroutineScope.launch {
-                val ok = withContext(Dispatchers.IO) { runCatching { client.addBackend(host, backendPort, user, pass) }.getOrDefault(false) }
+                val ok = withContext(Dispatchers.IO) {
+                  runCatching { client.addBackend(host, backendPort, user, pass, state.instance.proxyProtocol) }.getOrDefault(false)
+                }
                 showSnack(if (ok) "Backend добавлен" else "Не удалось добавить backend")
               }
             }, onRemove = { addr ->
@@ -287,7 +309,7 @@ fun T2sPanelScreen(
 }
 
 @Composable
-private fun OverviewTab(modifier: Modifier, state: T2sState, port: Int, downBps: Double, upBps: Double, samples: List<SpeedSample>, frameTimeMs: Long, collecting: Boolean, errorText: String?) {
+private fun OverviewTab(modifier: Modifier, state: T2sState, port: Int, downBps: Double, upBps: Double, samples: List<SpeedSample>, frameTimeMs: LongState, collecting: Boolean, errorText: String?) {
   LazyColumn(
     modifier = modifier,
     contentPadding = PaddingValues(top = 14.dp, bottom = 32.dp),
@@ -356,7 +378,7 @@ private fun ConnectionsTab(modifier: Modifier, connections: List<T2sConnection>,
 }
 
 @Composable
-private fun BackendsTab(modifier: Modifier, backends: List<T2sBackend>, onAdd: (String, Int, String, String) -> Unit, onRemove: (String) -> Unit) {
+private fun BackendsTab(modifier: Modifier, backends: List<T2sBackend>, protocol: String, onAdd: (String, Int, String, String) -> Unit, onRemove: (String) -> Unit) {
   var showAdd by remember { mutableStateOf(false) }
   LazyColumn(
     modifier = modifier,
@@ -380,12 +402,16 @@ private fun BackendsTab(modifier: Modifier, backends: List<T2sBackend>, onAdd: (
     if (backends.isEmpty()) item { EmptyCard("Backends не найдены") }
     items(backends, key = { it.addr }) { backend -> BackendCard(backend, onRemove) }
   }
-  if (showAdd) AddBackendDialog(onDismiss = { showAdd = false }, onAdd = { host, p, u, pass -> showAdd = false; onAdd(host, p, u, pass) })
+  if (showAdd) AddBackendDialog(protocol, onDismiss = { showAdd = false }, onAdd = { host, p, u, pass -> showAdd = false; onAdd(host, p, u, pass) })
 }
 
 @Composable
 private fun SettingsTab(modifier: Modifier, state: T2sState, poll: T2sPollResult?, onSetLimit: (Double) -> Unit) {
-  var limitText by remember(state.downloadLimitMbit) { mutableStateOf(if (state.downloadLimitMbit > 0.0) "%.2f".format(state.downloadLimitMbit) else "0") }
+  var limitText by rememberSaveable(state.downloadLimitMbit) {
+    val initial = state.downloadLimitMbit.takeIf { it.isFinite() && it >= 0.0 }
+    mutableStateOf(initial?.toBigDecimal()?.stripTrailingZeros()?.toPlainString().orEmpty())
+  }
+  val limit = remember(limitText) { parseDownloadLimit(limitText) }
   LazyColumn(
     modifier = modifier,
     contentPadding = PaddingValues(top = 14.dp, bottom = 32.dp),
@@ -394,9 +420,22 @@ private fun SettingsTab(modifier: Modifier, state: T2sState, poll: T2sPollResult
     item {
       PanelCard {
         Text("Лимиты", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-          OutlinedTextField(value = limitText, onValueChange = { limitText = it.filter { ch -> ch.isDigit() || ch == '.' || ch == ',' } }, modifier = Modifier.weight(1f), singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), label = { Text("Download Mbit/s") }, supportingText = { Text("0 = без ограничения") })
-          Button(onClick = { onSetLimit(limitText.replace(',', '.').toDoubleOrNull() ?: 0.0) }) { Text("Сохранить") }
+        AdaptiveActionRow(
+          label = stringResource(R.string.common_save),
+          icon = Icons.Filled.Save,
+          enabled = limit != null,
+          onClick = { limit?.let(onSetLimit) },
+        ) { fieldModifier ->
+          OutlinedTextField(
+            value = limitText,
+            onValueChange = { limitText = it },
+            modifier = fieldModifier,
+            singleLine = true,
+            isError = limitText.isNotBlank() && limit == null,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+            label = { Text("Mbit/s") },
+            supportingText = { Text(stringResource(R.string.non_root_t2s_download_limit)) },
+          )
         }
       }
     }
@@ -435,9 +474,12 @@ private fun SettingsTab(modifier: Modifier, state: T2sState, poll: T2sPollResult
 }
 
 @Composable
-private fun SpeedChartCard(samples: List<SpeedSample>, frameTimeMs: Long) = PanelCard {
+private fun SpeedChartCard(samples: List<SpeedSample>, frameTimeMs: LongState) = PanelCard {
   Text("График скорости", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-  if (samples.size < 2) {
+  // Read the frame clock here so animation does not invalidate the entire panel.
+  val now = frameTimeMs.longValue
+  val window = speedChartWindow(samples, now)
+  if (window == null) {
     Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
       Text("Ожидание данных…", color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -446,9 +488,9 @@ private fun SpeedChartCard(samples: List<SpeedSample>, frameTimeMs: Long) = Pane
     val upColor = Color(0xFF8B5CF6)
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.16f)
     val labelColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.74f)
-    val windowMs = 45_000L
-    val visibleSamples = samples.filter { it.timeMs >= frameTimeMs - windowMs - 1_000L && it.timeMs <= frameTimeMs }
-    val maxSpeed = max(1.0, visibleSamples.maxOf { max(it.downBps, it.upBps) })
+    val windowMs = SPEED_CHART_WINDOW_MS
+    val visibleSamples = window.samples
+    val maxSpeed = window.maxSpeed
     val scale = speedScale(maxSpeed)
     val labels = listOf(1.0, 0.66, 0.33, 0.0).map { formatScaledSpeed(maxSpeed * it, scale) }
 
@@ -457,7 +499,7 @@ private fun SpeedChartCard(samples: List<SpeedSample>, frameTimeMs: Long) = Pane
         Canvas(Modifier.fillMaxSize()) {
           val chartWidth = size.width
           val chartHeight = size.height
-          val startTime = frameTimeMs - windowMs
+          val startTime = now - windowMs
 
           repeat(4) { i ->
             val y = chartHeight * i / 3f
@@ -568,22 +610,23 @@ private fun SpeedChartCard(samples: List<SpeedSample>, frameTimeMs: Long) = Pane
   }
 }
 
-@Composable private fun AddBackendDialog(onDismiss: () -> Unit, onAdd: (String, Int, String, String) -> Unit) {
+@Composable private fun AddBackendDialog(protocol: String, onDismiss: () -> Unit, onAdd: (String, Int, String, String) -> Unit) {
+  val socks4 = protocol == "socks4"
   var host by remember { mutableStateOf("127.0.0.1") }
   var port by remember { mutableStateOf("") }
   var user by remember { mutableStateOf("") }
   var pass by remember { mutableStateOf("") }
-  AlertDialog(onDismissRequest = onDismiss, title = { Text("Добавить SOCKS backend") }, text = {
+  AlertDialog(onDismissRequest = onDismiss, title = { Text("Добавить backend (${protocol.uppercase()})") }, text = {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
       OutlinedTextField(host, { host = it }, label = { Text("Host") }, singleLine = true)
       OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) }, label = { Text("Port") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
-      OutlinedTextField(user, { user = it }, label = { Text("Username") }, singleLine = true)
-      OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true)
+      OutlinedTextField(user, { user = it }, label = { Text(if (socks4) stringResource(R.string.myproxy_socks4_user_id) else "Username") }, singleLine = true)
+      if (!socks4) OutlinedTextField(pass, { pass = it }, label = { Text("Password") }, singleLine = true)
     }
   }, confirmButton = {
     Button(onClick = {
       val parsedPort = port.toIntOrNull()?.takeIf { it in 1..65535 }
-      if (parsedPort != null) onAdd(host, parsedPort, user, pass)
+      if (parsedPort != null) onAdd(host, parsedPort, user, if (socks4) "" else pass)
     }) { Text("Добавить") }
   }, dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } })
 }

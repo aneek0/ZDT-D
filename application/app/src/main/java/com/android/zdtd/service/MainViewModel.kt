@@ -9,8 +9,9 @@ import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.BatteryManager
+import android.provider.OpenableColumns
 import android.util.Base64
-import android.util.Log
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.os.LocaleListCompat
@@ -19,10 +20,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.core.content.ContextCompat
 import com.android.zdtd.service.api.ApiClient
-import com.android.zdtd.service.api.ApiModels
 import com.android.zdtd.service.diagnostics.blockcheck.BlockcheckController
 import com.android.zdtd.service.diagnostics.nfqws.NfqwsTesterOverlayService
 import com.android.zdtd.service.diagnostics.nfqws.NfqwsTesterRunner
+import com.android.zdtd.service.api.ApiModels
 import com.android.zdtd.service.components.ToolArchiveKind
 import com.android.zdtd.service.components.ToolReleaseCatalog
 import com.android.zdtd.service.components.ToolReleaseSpec
@@ -32,6 +33,13 @@ import com.android.zdtd.service.components.RootBinaryComponentCatalog
 import com.android.zdtd.service.components.RootBinaryComponentRepository
 import com.android.zdtd.service.components.RootBinaryComponentStage
 import com.android.zdtd.service.components.RootBinaryComponentState
+import com.android.zdtd.service.components.selectUrnetworkForModuleInstall
+import com.android.zdtd.service.io.ExternalTextImport
+import com.android.zdtd.service.io.StrategicUploadResult
+import com.android.zdtd.service.io.VpnConfigFile
+import com.android.zdtd.service.io.publishImportedBackupCommand
+import com.android.zdtd.service.io.uploadPickedStrategicFile
+import com.android.zdtd.service.io.uploadVpnConfigDocument
 import com.android.zdtd.service.remote.RemoteControlCenter
 import com.android.zdtd.service.remote.RemoteRootClient
 import com.android.zdtd.service.singboxlx.SingBoxLxComponentError
@@ -48,17 +56,17 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -71,6 +79,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
@@ -100,6 +109,14 @@ private const val LSPOSED_HIDE_PREF_ENABLED = "enabled"
 private const val LSPOSED_HIDE_PREF_PACKAGES = "packages"
 private const val LSPOSED_HIDE_PREF_UIDS = "uids"
 private const val LSPOSED_HIDE_PREF_UPDATED_AT = "updated_at"
+private const val APP_DISTRIBUTION_META_DATA = "com.android.zdtd.service.DISTRIBUTION"
+private const val ONLINE_MODULE_VERSION_MISMATCH_MARKER = "ZDTD_ONLINE_MODULE_VERSION_MISMATCH"
+private const val ONLINE_MODULE_DOWNLOAD_FAILED_MARKER = "ZDTD_ONLINE_MODULE_DOWNLOAD_FAILED"
+private const val ONLINE_MODULE_URL = "https://github.com/aneek0/ZDT-D/releases/download/Technical_Assets/zdt_module.zip"
+private const val FULL_ROOT_APK_ASSET_NAME = "app-release.apk"
+private const val SERVICE_FULL_ROOT_APK_ASSET_NAME = "ZDT-D-service-build.apk"
+private const val MAX_FULL_ROOT_APK_BYTES = 1024L * 1024L * 1024L
+private const val MAX_ONLINE_MODULE_BYTES = 1024L * 1024L * 1024L
 
 enum class RootState {
   CHECKING,
@@ -136,6 +153,11 @@ data class SetupUiState(
   val manualZipPath: String = "",
   val showManualDialog: Boolean = false,
   val manualDialogText: String = "",
+  val showOnlineModuleVersionMismatchDialog: Boolean = false,
+  val onlineModuleVersionMismatchText: String = "",
+  val onlineModuleFullApkDownloading: Boolean = false,
+  val onlineModuleFullApkDownloadPercent: Int = 0,
+  val onlineModuleFullApkError: String? = null,
 
   // Update / integrity prompts
   val showUpdatePrompt: Boolean = false,
@@ -163,6 +185,7 @@ data class SetupUiState(
   /** Online distribution only: logical tools selected for the initial module install. */
   val installComponentsResolved: Boolean = false,
   val installSelectedComponents: Set<String> = emptySet(),
+  val retainUrnetworkOnInstall: Boolean = false,
   val showZygiskInstallConfirm: Boolean = false,
   val showKsuApatchZygiskWarning: Boolean = false,
   val showZygiskInstallRecoveryDialog: Boolean = false,
@@ -225,7 +248,7 @@ data class UiState(
   val token: String = "",
   val remoteTargetName: String = "",
   val remoteTargetAddress: String = "",
-val device: ApiModels.DeviceInfo = ApiModels.DeviceInfo(),
+  val device: ApiModels.DeviceInfo = ApiModels.DeviceInfo(),
   val statsPower: StatsPowerUiState = StatsPowerUiState(),
   val status: ApiModels.StatusReport? = null,
   // True when the daemon API responds successfully (e.g., /api/status returns 2xx).
@@ -245,7 +268,13 @@ val device: ApiModels.DeviceInfo = ApiModels.DeviceInfo(),
   val rootComponents: Map<String, RootBinaryComponentState> = emptyMap(),
 )
 
-
+private data class StartupTimingPlan(
+  val totalMs: Long,
+  val connectingEndMs: Long,
+  val completeMs: Long,
+) {
+  val loadingDurationMs: Long get() = (totalMs - completeMs - connectingEndMs).coerceAtLeast(0L)
+}
 
 private data class StatsDeviceCpuSnapshot(
   val totalTicks: Long,
@@ -260,6 +289,7 @@ data class LogLine(
   val msg: String,
 )
 
+// ----- Backup / Restore (working_folder) -----
 
 // ----- Program updates (zapret / zapret2 / mihomo / mieru / opera-proxy) -----
 
@@ -302,7 +332,331 @@ data class ProgramUpdatesUiState(
 )
 
 
+
+
+
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
+data class Nfqws2Item(
+  val index: Int,
+  val name: String?,
+  val displayName: String,
+  val enabled: Boolean,
+  val filters: List<Pair<String, String>>,
+  val lists: List<Nfqws2ListRef>,
+  val strategy: List<String>,
+  val raw: String,
+  val catalog: String,
+  val protocol: String,
+  val ports: String,
+)
+
+data class Nfqws2ListRef(
+  val kind: String,
+  val option: String,
+  val value: String,
+  val name: String,
+  val fileRef: Boolean,
+)
+
+data class Nfqws2StrategyOption(
+  val name: String,
+  val preset: String,
+  val lines: List<String>,
+  val builtin: Boolean,
+)
+
+data class Nfqws2ListSummary(
+  val name: String,
+  val kind: String,
+  val managed: Boolean,
+  val userEntries: Int,
+  val finalEntries: Int,
+)
+
+
+private fun itemFromJson(obj: JSONObject): Nfqws2Item {
+  val filtersJson = obj.optJSONArray("filters") ?: JSONArray()
+  val listsJson = obj.optJSONArray("lists") ?: JSONArray()
+  return Nfqws2Item(
+    index = obj.optInt("index"),
+    name = obj.optString("name").takeIf(String::isNotBlank),
+    displayName = obj.optString("display_name").ifBlank { obj.optString("name").ifBlank { "item ${obj.optInt("index")}" } },
+    enabled = obj.optBoolean("enabled", true),
+    filters = (0 until filtersJson.length()).mapNotNull { i ->
+      val f = filtersJson.optJSONObject(i) ?: return@mapNotNull null
+      f.optString("option") to f.optString("value")
+    },
+    lists = (0 until listsJson.length()).mapNotNull { i ->
+      val l = listsJson.optJSONObject(i) ?: return@mapNotNull null
+      Nfqws2ListRef(
+        kind = l.optString("kind"),
+        option = l.optString("option"),
+        value = l.optString("value"),
+        name = l.optString("name"),
+        fileRef = l.optBoolean("file_ref", false),
+      )
+    },
+    strategy = (0 until (obj.optJSONArray("strategy") ?: JSONArray()).length()).map { i ->
+      (obj.optJSONArray("strategy") ?: JSONArray()).optString(i)
+    },
+    raw = obj.optString("raw"),
+    catalog = obj.optString("catalog", "tcp"),
+    protocol = obj.optString("protocol", "TCP"),
+    ports = obj.optString("ports"),
+  )
+}
+
+fun listNfqws2Items(profile: String, onDone: (List<Nfqws2Item>?) -> Unit) {
+  launchIO {
+    val encoded = URLEncoder.encode(profile, "UTF-8")
+    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$encoded/items") }.getOrNull()
+    val items = obj?.optJSONArray("items")?.let { arr ->
+      (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::itemFromJson) }
+    }
+    withContext(Dispatchers.Main.immediate) { onDone(items) }
+  }
+}
+
+private fun postNfqws2ItemAction(profile: String, index: Int, action: String, body: JSONObject? = null, onDone: (Boolean) -> Unit) {
+  launchIO {
+    val encoded = URLEncoder.encode(profile, "UTF-8")
+    val ok = runCatching {
+      api.postJsonData("/api/presets/nfqws2/profile/$encoded/items/$index/$action", body ?: JSONObject())
+    }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok) }
+  }
+}
+
+fun setNfqws2ItemEnabled(profile: String, index: Int, enabled: Boolean, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "enabled", JSONObject().put("enabled", enabled), onDone)
+
+fun setNfqws2ItemStrategy(profile: String, index: Int, lines: List<String>, whole: Boolean = false, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "strategy", JSONObject().put("lines", JSONArray(lines)).put("whole", whole), onDone)
+
+fun setNfqws2ItemMatch(profile: String, index: Int, name: String?, filter: String?, hostlist: String?, ipset: String?, onDone: (Boolean) -> Unit = {}) {
+  val body = JSONObject()
+  name?.let { body.put("name", it) }
+  filter?.let { body.put("filter", it) }
+  hostlist?.let { body.put("hostlist", it) }
+  ipset?.let { body.put("ipset", it) }
+  postNfqws2ItemAction(profile, index, "match", body, onDone)
+}
+
+fun setNfqws2ItemRaw(profile: String, index: Int, raw: String, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "raw", JSONObject().put("raw", raw), onDone)
+
+fun appendNfqws2Item(profile: String, template: List<String>, at: Int? = null, onDone: (Boolean) -> Unit = {}) {
+  val body = JSONObject().put("template", JSONArray(template))
+  at?.let { body.put("at", it) }
+  launchIO {
+    val encoded = URLEncoder.encode(profile, "UTF-8")
+    val ok = runCatching { api.postJsonData("/api/presets/nfqws2/profile/$encoded/items/append", body) }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok) }
+  }
+}
+
+fun deleteNfqws2Item(profile: String, index: Int, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "delete", null, onDone)
+
+fun duplicateNfqws2Item(profile: String, index: Int, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "duplicate", null, onDone)
+
+fun moveNfqws2Item(profile: String, index: Int, delta: Int, onDone: (Boolean) -> Unit = {}) =
+  postNfqws2ItemAction(profile, index, "move", JSONObject().put("delta", delta), onDone)
+
+fun listNfqws2Strategies(onDone: (Map<String, List<Nfqws2StrategyOption>>) -> Unit) {
+  launchIO {
+    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/default/strategies") }.getOrNull()
+    val families = obj?.optJSONObject("families")?.let { fam ->
+      fam.keys().asSequence().associateWith { key ->
+        val arr = fam.optJSONArray(key) ?: JSONArray()
+        (0 until arr.length()).mapNotNull { i ->
+          val o = arr.optJSONObject(i) ?: return@mapNotNull null
+          val lines = (0 until (o.optJSONArray("lines") ?: JSONArray()).length()).map { j -> (o.optJSONArray("lines") ?: JSONArray()).optString(j) }
+          Nfqws2StrategyOption(
+            name = o.optString("name"),
+            preset = o.optString("preset"),
+            lines = lines,
+            builtin = o.optBoolean("builtin", false),
+          )
+        }
+      }
+    } ?: emptyMap()
+    withContext(Dispatchers.Main.immediate) { onDone(families) }
+  }
+}
+
+fun listNfqws2Lists(profile: String, onDone: (List<Nfqws2ListSummary>?) -> Unit) {
+  launchIO {
+    val encoded = URLEncoder.encode(profile, "UTF-8")
+    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$encoded/lists") }.getOrNull()
+    val lists = obj?.optJSONArray("lists")?.let { arr ->
+      (0 until arr.length()).mapNotNull { i ->
+        val o = arr.optJSONObject(i) ?: return@mapNotNull null
+        Nfqws2ListSummary(
+          name = o.optString("name"),
+          kind = o.optString("kind"),
+          managed = o.optBoolean("managed", false),
+          userEntries = o.optInt("user_entries"),
+          finalEntries = o.optInt("final_entries"),
+        )
+      }
+    }
+    withContext(Dispatchers.Main.immediate) { onDone(lists) }
+  }
+}
+
+fun readNfqws2List(profile: String, name: String, onDone: (Triple<List<String>, List<String>, List<String>>?) -> Unit) {
+  launchIO {
+    val p = URLEncoder.encode(profile, "UTF-8")
+    val n = URLEncoder.encode(name, "UTF-8")
+    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$p/lists/$n") }.getOrNull()
+    val result = obj?.takeIf { it.optBoolean("ok", false) }?.let { o ->
+      Triple(
+        o.optJSONArray("base").orEmptyStrings(),
+        o.optJSONArray("user").orEmptyStrings(),
+        o.optJSONArray("final").orEmptyStrings(),
+      )
+    }
+    withContext(Dispatchers.Main.immediate) { onDone(result) }
+  }
+}
+
+private fun JSONArray?.orEmptyStrings(): List<String> =
+  this?.let { (0 until it.length()).map { i -> it.optString(i) } } ?: emptyList()
+
+fun saveNfqws2List(profile: String, name: String, entries: List<String>, kind: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
+  launchIO {
+    val p = URLEncoder.encode(profile, "UTF-8")
+    val n = URLEncoder.encode(name, "UTF-8")
+    val err = mutableListOf<String?>()
+    val ok = runCatching {
+      api.putJsonData("/api/presets/nfqws2/profile/$p/lists/$n", JSONObject().put("entries", JSONArray(entries)).put("kind", kind))
+    }.onFailure { e ->
+      android.util.Log.e("ZDTD-Lists", "saveNfqws2List $name failed: ${e.message}")
+      err.add(e.message)
+    }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
+  }
+}
+
+fun createNfqws2List(profile: String, name: String, kind: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
+  launchIO {
+    val p = URLEncoder.encode(profile, "UTF-8")
+    val err = mutableListOf<String?>()
+    val ok = runCatching {
+      api.postJsonData("/api/presets/nfqws2/profile/$p/lists", JSONObject().put("name", name).put("kind", kind))
+    }.onFailure { e ->
+      android.util.Log.e("ZDTD-Lists", "createNfqws2List $name failed: ${e.message}")
+      err.add(e.message)
+    }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
+  }
+}
+
+fun deleteNfqws2List(profile: String, name: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
+  launchIO {
+    val p = URLEncoder.encode(profile, "UTF-8")
+    val n = URLEncoder.encode(name, "UTF-8")
+    val err = mutableListOf<String?>()
+    val ok = runCatching { api.postJsonData("/api/presets/nfqws2/profile/$p/lists/$n/delete", JSONObject()) }.onFailure { e ->
+      android.util.Log.e("ZDTD-Lists", "deleteNfqws2List $name failed: ${e.message}")
+      err.add(e.message)
+    }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
+  }
+}
+
+// ---- NFQWS2 per-item cutover (legacy global-selection -> per-item lists) ----
+
+data class Nfqws2CutoverStatus(
+  val state: String,
+  val version: Int,
+  val pendingProfiles: List<String>,
+)
+
+fun getNfqws2CutoverStatus(onDone: (Nfqws2CutoverStatus?) -> Unit) {
+  launchIO {
+    val obj = runCatching { api.getJsonData("/api/cutover/nfqws2-items") }.getOrNull()
+    val status = obj?.let { o ->
+      Nfqws2CutoverStatus(
+        state = o.optString("state", "not_needed"),
+        version = o.optInt("version", 0),
+        pendingProfiles = o.optJSONArray("pending_profiles")?.let { arr ->
+          (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf(String::isNotBlank) }
+        } ?: emptyList(),
+      )
+    }
+    withContext(Dispatchers.Main.immediate) { onDone(status) }
+  }
+}
+
+fun runNfqws2ItemsCutover(onDone: (Boolean, String?) -> Unit) {
+  launchIO {
+    val result = runCatching { api.postJsonResult("/api/cutover/nfqws2-items/run", JSONObject()) }
+    val ok = result.isSuccess
+    val backupDir = result.getOrNull()?.optString("backup_dir")?.takeIf(String::isNotBlank)
+    if (!ok) {
+      val detail = result.exceptionOrNull()?.message?.trim().orEmpty()
+      log("ERR", if (detail.isBlank()) "cutover failed" else "cutover failed — $detail")
+    } else {
+      log("OK", "nfqws2 per-item cutover complete")
+    }
+    withContext(Dispatchers.Main.immediate) { onDone(ok, backupDir) }
+  }
+}
+
+fun applyStrategicVariant(programId: String, profile: String, file: String, hostlists: List<String> = emptyList(), excludeHostlists: List<String> = emptyList(), ipsets: List<String> = emptyList(), excludeIpsets: List<String> = emptyList(), onDone: (Boolean) -> Unit = {}) {
+  launchIO {
+    val payload = JSONObject()
+      .put("program", programId)
+      .put("profile", profile)
+      .put("file", file)
+    payload.put("hostlists", JSONArray(hostlists))
+    payload.put("exclude_hostlists", JSONArray(excludeHostlists))
+    payload.put("ipsets", JSONArray(ipsets))
+    payload.put("exclude_ipsets", JSONArray(excludeIpsets))
+    Log.d("ZDT-hostlist", "applyStrategicVariant: $payload")
+    val ok = runCatching { api.postJsonData("/api/strategicvar/apply", payload) }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok) }
+  }
+}
+
+  /**
+   * Blocks until the daemon's runtime-apply queue finishes the work the app
+   * just queued (or times out). The browser check must not race the engine
+   * restart: "queued"/"running" mean the old rules are still live.
+   */
+  suspend fun awaitRuntimeApplySettled(timeoutMs: Long = 15_000): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+      val state = runCatching { withContext(Dispatchers.IO) { api.getRuntimeApplyStatus().state } }
+        .getOrDefault("idle")
+      when (state) {
+        "idle", "success", "failed", "deferred_until_start", "no_active_runtime" -> return true
+        // Still queued/running: poll again.
+      }
+      delay(400)
+    }
+    return false
+  }
+
+fun applyProfileHostlists(programId: String, profile: String, hostlists: List<String>, excludeHostlists: List<String> = emptyList(), ipsets: List<String> = emptyList(), excludeIpsets: List<String> = emptyList(), onDone: (Boolean) -> Unit = {}) {
+  launchIO {
+    val payload = JSONObject()
+      .put("program", programId)
+      .put("profile", profile)
+    payload.put("hostlists", JSONArray(hostlists))
+    payload.put("exclude_hostlists", JSONArray(excludeHostlists))
+    payload.put("ipsets", JSONArray(ipsets))
+    payload.put("exclude_ipsets", JSONArray(excludeIpsets))
+    Log.d("ZDT-hostlist", "applyProfileHostlists: $payload")
+    val ok = runCatching { api.postJsonData("/api/strategicvar/hostlists", payload) }.getOrDefault(false)
+    Log.d("ZDT-hostlist", "applyProfileHostlists ok=$ok")
+    withContext(Dispatchers.Main.immediate) { onDone(ok) }
+  }
+}
 
   private val ctx: Context = app.applicationContext
 
@@ -321,6 +675,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   private val componentSelectionStore = ComponentSelectionStore(root)
   private val rootBinaryComponentRepository = RootBinaryComponentRepository(ctx, root, componentSelectionStore)
   private val componentSelectionMutex = Mutex()
+
+  // Version probes and manifest reads are expensive; keep them in memory.
+  private val manifestVersionCache = LinkedHashMap<String, String>()
+  private val manifestVersionLock = Any()
+  private val binaryVersionCache = LinkedHashMap<String, Map<String, String>>()
+  private val binaryVersionLock = Any()
 
   private val hotspotSettingsMutex = Mutex()
 
@@ -362,9 +722,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
   private val _logs = MutableStateFlow<List<LogLine>>(emptyList())
   val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
-  // Monotonic id so each log line keeps a stable, unique LazyColumn key even when
-  // multiple lines share the same second-resolution timestamp and message text.
-  private val logLineId = java.util.concurrent.atomic.AtomicLong(0)
 
   // ----- Backup / Restore -----
   private val _backup = MutableStateFlow(BackupUiState())
@@ -388,13 +745,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
       hotspotT2sEnabled = false,
       hotspotT2sTarget = "",
       hotspotT2sSingboxProfile = "",
+      hotspotT2sSingboxLxProfile = "",
       hotspotT2sWireproxyProfile = "",
       hotspotT2sCaptureAll = false,
       selinuxPermissiveEnabled = false,
       ipForwardEnabled = false,
       tproxyEnabled = false,
       daemonStatusNotificationEnabled = root.isDaemonStatusNotificationEnabled(),
-      daemonAutoRestartEnabled = root.isDaemonAutoRestartEnabled(),
     )
   )
   val appUpdate: StateFlow<AppUpdateUiState> = _appUpdate.asStateFlow()
@@ -408,8 +765,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   val appUpdateEvents: SharedFlow<AppUpdateEvent> = _appUpdateEvents.asSharedFlow()
 
   // ----- Runtime permissions (Android 13+) -----
-  private val _notificationEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
-  val notificationEvents: SharedFlow<Unit> = _notificationEvents.asSharedFlow()
+  private val _notificationEvents = MutableSharedFlow<NotificationEvent>(extraBufferCapacity = 4)
+  val notificationEvents: SharedFlow<NotificationEvent> = _notificationEvents.asSharedFlow()
 
   // One-shot toasts for user-facing feedback (e.g. manual update checks).
   private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -418,7 +775,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   private fun toast(msg: String) {
     _toastEvents.tryEmit(msg)
   }
-
 
   private fun scheduleProxyInfoApply(reason: String) {
     proxyInfoApplyJob?.cancel()
@@ -455,8 +811,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
           _appUpdate.update { it.copy(runtimeApplyStatus = status, runtimeApplyVisible = true) }
           if (status.state != lastState) {
             lastState = status.state
-            val detail = status.error?.takeIf { it.isNotBlank() } ?: status.message
-            log(if (status.state == "failed") "ERR" else "OK", "runtime apply ${status.state}: $detail")
+            log("OK", "runtime apply ${status.state}: ${status.message}")
           }
         }
         if (status.finished) {
@@ -469,8 +824,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
   }
 
+  private fun beginRuntimeApplyPollingIfAppList(path: String, reason: String = path) {
+    if (isRuntimeApplyAppListPath(path)) {
+      beginRuntimeApplyPolling(reason)
+    }
+  }
+
   private var appUpdateCheckedThisSession: Boolean = false
   private var appUpdateDownloadJob: Job? = null
+  private var fullRootFallbackDownloadJob: Job? = null
+  private var pendingFullRootFallbackApkPath: String? = null
+  private var pendingOnlineModuleMismatch: ModuleBuildInfo? = null
   private var appReleaseBuildPollJob: Job? = null
   private var lastReleaseBuildApiFallbackAtMs: Long = 0L
   private var lastReleaseReadyApiCheckAtMs: Long = 0L
@@ -488,30 +852,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   @Volatile private var statsPowerReady: Boolean = false
   private var daemonLogJob: Job? = null
   private var startupJob: Job? = null
-  private var settingsRefreshJob: Job? = null
-  private var proxyInfoApplyJob: Job? = null
-  private var runtimeApplyPollJob: Job? = null
-  private val proxyInfoApplyDelayMs: Long = 1_200L
-  private var appVisible: Boolean = false
-  private var startupCompleted: Boolean = false
-  private val statusFreshMs: Long = 1_800L
-  private val programsFreshMs: Long = 1_200L
-  private val statusPollFailureThreshold: Int = 5
-  private val statusPollGraceMs: Long = 60_000L
-  private val statusPollWarnLogThrottleMs: Long = 45_000L
-  @Volatile private var lastStatusFetchAtMs: Long = 0L
-  @Volatile private var lastStatusOkAtMs: Long = 0L
-  @Volatile private var lastStatusPollWarnLogAtMs: Long = 0L
-  @Volatile private var statusPollFailureCount: Int = 0
-  @Volatile private var lastProgramsFetchAtMs: Long = 0L
-  @Volatile private var statusRefreshInFlight: Boolean = false
-  @Volatile private var programsRefreshInFlight: Boolean = false
-  @Volatile private var activeMainTabHint: String = "HOME"
-
-  // ----- Daemon process lifecycle (auto restart / manual start / kill all) -----
   private val daemonProcessControl = DaemonProcessControl(ctx, root)
-  /** Serializes every daemon process operation: manual actions and auto-restart rounds. */
   private val daemonLifecycleMutex = Mutex()
+  private var daemonRestartJob: Job? = null
   /** Manual start / kill-all only. Auto restarts are tracked separately. */
   private var daemonActionJob: Job? = null
   /**
@@ -539,10 +882,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
    * until a manual Start or a genuine online answer clears it. In-memory only.
    */
   @Volatile private var deliberateDaemonStop: Boolean = false
+  private var settingsRefreshJob: Job? = null
+  private var proxyInfoApplyJob: Job? = null
+  private var runtimeApplyPollJob: Job? = null
+  private val proxyInfoApplyDelayMs: Long = 1_200L
+  private var appVisible: Boolean = false
+  private var startupCompleted: Boolean = false
+  private val startupMinVisibleMsRange: LongRange = 2_000L..4_500L
+  private val startupMinCompleteMs: Long = 900L
+  private val startupMinConnectingMsFloor: Long = 700L
+  private val startupMinLoadingMsFloor: Long = 400L
+
+  private val statusFreshMs: Long = 1_800L
+  private val programsFreshMs: Long = 1_200L
+  private val statusPollFailureThreshold: Int = 5
+  private val statusPollGraceMs: Long = 60_000L
+  private val statusPollWarnLogThrottleMs: Long = 45_000L
+  @Volatile private var lastStatusFetchAtMs: Long = 0L
+  @Volatile private var lastStatusOkAtMs: Long = 0L
+  @Volatile private var lastStatusPollWarnLogAtMs: Long = 0L
+  @Volatile private var statusPollFailureCount: Int = 0
+  @Volatile private var lastProgramsFetchAtMs: Long = 0L
+  @Volatile private var statusRefreshInFlight: Boolean = false
+  @Volatile private var programsRefreshInFlight: Boolean = false
+  @Volatile private var activeMainTabHint: String = "HOME"
 
   private var didInit: Boolean = false
-  private var appUpdateBannerDismissedThisSession: Boolean = false
   private var startedFromLauncher: Boolean = true
+  private val logLineId = java.util.concurrent.atomic.AtomicLong(0)
+  private var appUpdateBannerDismissedThisSession: Boolean = false
 
   private fun isSetupDone(): Boolean = _setup.value.step == SetupStep.DONE
 
@@ -677,6 +1045,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val buildNumber: Long?,
   )
 
+  private class OnlineModuleVersionMismatchException(
+    val moduleBuild: ModuleBuildInfo,
+  ) : Exception(ONLINE_MODULE_VERSION_MISMATCH_MARKER)
 
   private fun parseModuleBuildInfo(modulePropText: String): ModuleBuildInfo = ModuleBuildInfo(
     versionName = parseVersion(modulePropText),
@@ -749,11 +1120,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   }
 
   private fun releaseApkUrl(tag: String): String {
-    // Asset name is stable by design.
-    return "https" + "://github.com/aneek0/ZDT-D/releases/download/${tag}/app-release.apk"
+    return "https" + "://github.com/aneek0/ZDT-D/releases/download/${tag}/${releaseApkAssetName()}"
   }
 
-  private fun releaseApkAssetName(): String = "app-release.apk"
+  private fun releaseDistribution(): String {
+    val distribution = moduleDistributionSnapshot()
+    return when {
+      distribution.usesOnlineModule -> "online"
+      distribution.buildMode == "bundled" || distribution.manifestMode == "bundled" -> "bundled"
+      else -> error(
+        "App updates are unavailable for build=${distribution.buildMode} manifest=${distribution.manifestMode}",
+      )
+    }
+  }
+
+  private fun releaseApkAssetName(): String = when (releaseDistribution()) {
+    "online" -> "app-release-online.apk"
+    else -> "app-release.apk"
+  }
 
   private fun isExpectedReleaseApkUrl(url: String): Boolean = runCatching {
     val uri = Uri.parse(url)
@@ -774,17 +1158,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
       }
       .build()
 
-    val resp = executeGithubRequest(req)
-    if (resp == null) {
+    try {
+      githubHttp.newCall(req).execute().use { resp ->
+        if (isGitHubApiUrl(url)) markGitHubApiOnline(true)
+        val code = resp.code
+        val newEtag = resp.header("ETag")
+        val body = if (code == 200) resp.body?.string() else null
+        return Triple(code, body, newEtag)
+      }
+    } catch (e: Exception) {
       if (isGitHubApiUrl(url)) markGitHubApiOnline(false)
-      throw IOException("GitHub unreachable on all routes")
-    }
-    resp.use {
-      if (isGitHubApiUrl(url)) markGitHubApiOnline(true)
-      val code = it.code
-      val newEtag = it.header("ETag")
-      val body = if (code == 200) it.body?.string() else null
-      return Triple(code, body, newEtag)
+      throw e
     }
   }
 
@@ -794,15 +1178,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
       .url(url)
       .header("User-Agent", "ZDT-D-Android")
       .build()
-    val resp = executeGithubRequest(req)
-    if (resp == null) {
+    return try {
+      githubHttp.newCall(req).execute().use { resp ->
+        if (isGitHubApiUrl(url)) markGitHubApiOnline(true)
+        if (!resp.isSuccessful) return null
+        return resp.body?.string()
+      }
+    } catch (e: Exception) {
       if (isGitHubApiUrl(url)) markGitHubApiOnline(false)
-      return null
-    }
-    resp.use {
-      if (isGitHubApiUrl(url)) markGitHubApiOnline(true)
-      if (!it.isSuccessful) return null
-      return it.body?.string()
+      null
     }
   }
 
@@ -968,7 +1352,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
   }
 
   private suspend fun fetchWorkflowJobs(runId: Long): List<WorkflowJobInfo> {
-    val body = httpGetText("https" + "://api.github.com/repos/aneek0/ZDT-D/actions/runs/${runId}/jobs?per_page=100") ?: return emptyList()
+    val body = httpGetText("https://api.github.com/repos/aneek0/ZDT-D/actions/runs/${runId}/jobs?per_page=100") ?: return emptyList()
     val arr = runCatching { JSONObject(body).optJSONArray("jobs") }.getOrNull() ?: return emptyList()
     return buildList {
       for (i in 0 until arr.length()) {
@@ -1286,7 +1670,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val releaseAssetReady = releaseMeta?.assetReady == true && releaseHasApkAsset(releaseJson)
     val releaseReady = releaseVersionCode >= rc && releaseAssetReady
 
-    appUpdateBannerDismissedThisSession = false
     root.setAppUpdateLastCheckTs(now)
     root.setCachedAppUpdateAvailable(true)
     root.setCachedAppUpdateUrgent(urgent)
@@ -1310,7 +1693,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
       _appUpdate.update { it.copy(
         enabled = root.isAppUpdateCheckEnabled(),
         checking = false,
-        bannerVisible = !appUpdateBannerDismissedThisSession,
         urgent = urgent,
         localVersionName = localName,
         localVersionCode = localCode,
@@ -1321,7 +1703,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         downloadUrl = null,
         releaseBuild = buildUi,
         errorText = null,
-      ) }
+      ).showAvailableApkUpdate(manual) }
       startReleaseBuildPolling()
       if (manual) toast(str(R.string.app_update_release_preparing_title))
       return
@@ -1332,7 +1714,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     _appUpdate.update { it.copy(
       enabled = root.isAppUpdateCheckEnabled(),
       checking = false,
-      bannerVisible = !appUpdateBannerDismissedThisSession,
       urgent = urgent,
       localVersionName = localName,
       localVersionCode = localCode,
@@ -1352,7 +1733,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         ),
       ),
       errorText = null,
-    ) }
+    ).showAvailableApkUpdate(manual) }
 
     if (manual) {
       toast(if (urgent) str(R.string.mv_auto_006) else str(R.string.mv_auto_007))
@@ -1419,7 +1800,6 @@ private fun restoreCachedAppUpdateState() {
   _appUpdate.update { it.copy(
     enabled = true,
     checking = false,
-    bannerVisible = true,
     urgent = urgent,
     localVersionName = localName,
     localVersionCode = localCode,
@@ -1438,8 +1818,8 @@ private fun restoreCachedAppUpdateState() {
       AppReleaseBuildUi()
     },
     errorText = null,
-  ) }
-  if (downloadUrl.isNullOrBlank()) {
+  ).showAvailableApkUpdate() }
+  if (downloadUrl.isNullOrBlank() && _appUpdate.value.bannerVisible) {
     startReleaseBuildPolling()
   }
 }
@@ -1470,6 +1850,9 @@ fun onApkInstallerReturned(filePath: String?) {
         downloadSpeedBytesPerSec = 0,
       )
     }
+  }
+  if (pendingFullRootFallbackApkPath == filePath) {
+    pendingFullRootFallbackApkPath = null
   }
 }
 
@@ -1515,7 +1898,7 @@ private fun clearDownloadedUpdateApk() {
 
   private suspend fun downloadLatestApk(url: String): String? {
     check(isExpectedReleaseApkUrl(url)) {
-      "Unexpected update APK URL: $url"
+      "Unexpected update APK URL for ${releaseDistribution()} distribution"
     }
     val dest = File(ctx.cacheDir, "zdt_app_update.apk")
     runCatching { dest.delete() }
@@ -1525,8 +1908,7 @@ private fun clearDownloadedUpdateApk() {
       .header("User-Agent", "ZDT-D-Android")
       .build()
 
-    val resp = executeGithubRequest(req) ?: return null
-    resp.use { resp ->
+    githubHttp.newCall(req).execute().use { resp ->
       if (!resp.isSuccessful) return null
       val body = resp.body ?: return null
       val total = body.contentLength().takeIf { it > 0 } ?: -1L
@@ -1579,6 +1961,12 @@ private fun clearDownloadedUpdateApk() {
       PackageManager.GET_META_DATA,
     ) ?: error("Unable to inspect downloaded update APK")
     check(info.packageName == BuildConfig.APPLICATION_ID) { "Update APK package mismatch" }
+    val distribution = info.applicationInfo?.metaData
+      ?.getString(APP_DISTRIBUTION_META_DATA)
+      .orEmpty()
+    check(distribution == releaseDistribution()) {
+      "Update APK distribution mismatch: expected=${releaseDistribution()} actual=$distribution"
+    }
   }
 
   private suspend fun readBootIdRoot(): String {
@@ -1876,14 +2264,8 @@ private fun clearDownloadedUpdateApk() {
       refreshPrograms()
       return
     }
+
     if (startupJob?.isActive == true) return
-    // A deliberate kill means "offline until I start it": re-running the
-    // handshake would only flash a connecting/error overlay. Resume polling
-    // keeps running above once the daemon had already been reached.
-    if (deliberateDaemonStop) {
-      _uiState.update { it.copy(daemonOnline = false, daemonUnavailableVisible = false) }
-      return
-    }
     startStartupHandshake()
   }
 
@@ -1952,13 +2334,44 @@ private fun clearDownloadedUpdateApk() {
     }
   }
 
-  private fun beginStartupHandshake() {
+  private suspend fun waitForStartupElapsed(startedAt: Long, minElapsedMs: Long) {
+    val remaining = minElapsedMs - (System.currentTimeMillis() - startedAt)
+    if (remaining > 0L) delay(remaining)
+  }
+
+  private fun createStartupTimingPlan(): StartupTimingPlan {
+    val totalMs = Random.nextLong(startupMinVisibleMsRange.first, startupMinVisibleMsRange.last + 1L)
+    val remainingBeforeComplete = (totalMs - startupMinCompleteMs).coerceAtLeast(
+      startupMinConnectingMsFloor + startupMinLoadingMsFloor
+    )
+    val maxConnecting = minOf(
+      3_200L,
+      (remainingBeforeComplete - startupMinLoadingMsFloor).coerceAtLeast(startupMinConnectingMsFloor)
+    )
+    val connectingEndMs = if (maxConnecting <= startupMinConnectingMsFloor) {
+      startupMinConnectingMsFloor
+    } else {
+      Random.nextLong(startupMinConnectingMsFloor, maxConnecting + 1L)
+    }
+    return StartupTimingPlan(
+      totalMs = totalMs,
+      connectingEndMs = connectingEndMs,
+      completeMs = startupMinCompleteMs,
+    )
+  }
+
+  private fun beginStartupHandshake(plan: StartupTimingPlan) {
     _uiState.update { st ->
       st.copy(
-        startup = st.startup.copy(
+        startup = StartupUiState(
           visible = true,
           stage = StartupStage.CONNECTING_DAEMON,
           errorText = "",
+          moduleFound = false,
+          moduleStructureOk = true,
+          connectingDurationMs = plan.connectingEndMs.toInt(),
+          loadingDurationMs = plan.loadingDurationMs.toInt(),
+          completeDurationMs = plan.completeMs.toInt(),
         )
       )
     }
@@ -1967,10 +2380,6 @@ private fun clearDownloadedUpdateApk() {
   private fun finishStartupHandshake() {
     startupCompleted = true
     startupJob = null
-    // A completed handshake is a genuine online daemon: deliberate offline ends.
-    deliberateDaemonStop = false
-    resetDaemonRestartAttempts()
-    wakeDaemonAutoRestartSupervisor()
     _uiState.update { st ->
       st.copy(
         startup = st.startup.copy(
@@ -1986,7 +2395,10 @@ private fun clearDownloadedUpdateApk() {
     startDaemonLogPolling()
     refreshPrograms()
     refreshDaemonSettings()
-    _uiState.update { it.copy(startup = StartupUiState.hidden(), daemonUnavailableVisible = false) }
+    launchIO {
+      delay(startupMinCompleteMs)
+      _uiState.update { it.copy(startup = StartupUiState.hidden(), daemonUnavailableVisible = false) }
+    }
   }
 
 
@@ -1995,25 +2407,18 @@ private fun clearDownloadedUpdateApk() {
       if (st.remoteTargetName.isNotBlank()) {
         st.copy(daemonOnline = false, daemonUnavailableVisible = false)
       } else {
-        val showOverlay = startupCompleted && appVisible && !deliberateDaemonStop && daemonActionJob?.isActive != true
+        val showOverlay = startupCompleted && appVisible && !deliberateDaemonStop && daemonRestartJob?.isActive != true
         val nextVisible = if (showOverlay) true else st.daemonUnavailableVisible
         if (!st.daemonOnline && st.daemonUnavailableVisible == nextVisible) st
         else st.copy(daemonOnline = false, daemonUnavailableVisible = nextVisible)
       }
     }
-    maybeAutoRestartDaemon("status polling")
   }
 
-  /**
-   * A real connection zeroes the auto-restart budget and releases any pending
-   * supervisor: it either exits now or finds the daemon online after the wake.
-   */
   private fun noteStatusPollSuccess(now: Long = System.currentTimeMillis()) {
     statusPollFailureCount = 0
     lastStatusOkAtMs = now
-    // A genuine answer from the daemon ends any deliberate-offline state.
     deliberateDaemonStop = false
-    resetDaemonRestartAttempts()
     wakeDaemonAutoRestartSupervisor()
   }
 
@@ -2028,6 +2433,7 @@ private fun clearDownloadedUpdateApk() {
       handleDaemonUnreachable()
       log("ERR", "$source failed after $failures attempts: $message")
       lastStatusPollWarnLogAtMs = now
+      maybeAutoRestartDaemon("status polling")
       return
     }
 
@@ -2048,6 +2454,7 @@ private fun clearDownloadedUpdateApk() {
       log("WARN", "startup handshake failed while daemon was deliberately stopped")
       return
     }
+    maybeAutoRestartDaemon("startup handshake")
     val moduleFound = moduleDirExists()
     val structureOk = if (moduleFound) moduleStructureLooksValid() else false
     val msg = if (moduleFound) {
@@ -2068,38 +2475,6 @@ private fun clearDownloadedUpdateApk() {
         )
       )
     }
-    maybeAutoRestartDaemon("startup handshake")
-  }
-
-
-  private fun startStartupHandshake(): Job {
-  startupJob?.cancel()
-  val job = launchIO {
-    startupCompleted = false
-    val startupStartedAt = System.currentTimeMillis()
-
-    beginStartupHandshake()
-    val deadline = startupStartedAt + 10_000L
-    while (isActive && System.currentTimeMillis() < deadline) {
-      try {
-        val rep = api.getStatus()
-        _uiState.update { it.copy(status = rep, daemonOnline = true, daemonUnavailableVisible = false) }
-        root.setCachedServiceOn(ApiModels.isServiceOn(rep))
-        finishStartupHandshake()
-        return@launchIO
-      } catch (_: Throwable) {
-      }
-      delay(700)
-    }
-    failStartupHandshake()
-  }
-  startupJob = job
-  return job
-}
-
-  fun retryDaemonStartup() {
-    if (_rootState.value != RootState.GRANTED || !isSetupDone() || !appVisible) return
-    startStartupHandshake()
   }
 
   // ----- Daemon process lifecycle -----
@@ -2493,14 +2868,42 @@ private fun clearDownloadedUpdateApk() {
     _appUpdate.update { it.copy(daemonActionInProgress = false) }
   }
 
-  fun setDaemonAutoRestartEnabled(enabled: Boolean) {
-    root.setDaemonAutoRestartEnabled(enabled)
-    _appUpdate.update { it.copy(daemonAutoRestartEnabled = enabled) }
-    // Toggling is an explicit user decision: give the next failure a fresh budget.
-    resetDaemonRestartAttempts()
-    if (!enabled) cancelDaemonAutoRestartSupervisor()
-    log("OK", "daemon auto restart ${if (enabled) "enabled" else "disabled"}")
-    if (enabled) maybeAutoRestartDaemon("toggled on")
+
+  private fun startStartupHandshake(): Job {
+  startupJob?.cancel()
+  val job = launchIO {
+    startupCompleted = false
+    val startupStartedAt = System.currentTimeMillis()
+    val timingPlan = createStartupTimingPlan()
+    val loadingStageStartAt = timingPlan.connectingEndMs + timingPlan.loadingDurationMs
+
+    beginStartupHandshake(timingPlan)
+    val deadline = startupStartedAt + 10_000L
+    while (isActive && System.currentTimeMillis() < deadline) {
+      try {
+        val rep = api.getStatus()
+        _uiState.update { it.copy(status = rep, daemonOnline = true, daemonUnavailableVisible = false) }
+        root.setCachedServiceOn(ApiModels.isServiceOn(rep))
+        waitForStartupElapsed(startupStartedAt, timingPlan.connectingEndMs)
+        if (!isActive) return@launchIO
+        setStartupStage(StartupStage.LOADING_STATUS)
+        waitForStartupElapsed(startupStartedAt, loadingStageStartAt)
+        if (!isActive) return@launchIO
+        finishStartupHandshake()
+        return@launchIO
+      } catch (_: Throwable) {
+      }
+      delay(700)
+    }
+    failStartupHandshake()
+  }
+  startupJob = job
+  return job
+}
+
+  fun retryDaemonStartup() {
+    if (_rootState.value != RootState.GRANTED || !isSetupDone() || !appVisible) return
+    startStartupHandshake()
   }
 
   /**
@@ -2566,130 +2969,6 @@ private fun clearDownloadedUpdateApk() {
       if (failed) {
         withContext(Dispatchers.Main.immediate) {
           toast(str(R.string.settings_daemon_start_failed))
-        }
-      }
-    }
-  }
-
-  /**
-   * Manual "kill all ZDT-D processes". Auto-restart is disabled FIRST — both the
-   * preference and the supervisor — so nothing resurrects the daemon. The
-   * daemon's own `start.json` flag is cleared before anything dies (an offline
-   * kill must still survive a reboot), then `/api/stop` is asked to stop, its
-   * asynchronous cleanup is awaited, testers are halted, and finally the exact
-   * executable paths are killed by root.
-   */
-  fun killAllDaemonProcesses() {
-    // Disable resurrection before reserving anything: this must also happen when
-    // another manual action still owns the busy flag.
-    root.setDaemonAutoRestartEnabled(false)
-    _appUpdate.update { it.copy(daemonAutoRestartEnabled = false) }
-    cancelDaemonAutoRestartSupervisor()
-    resetDaemonRestartAttempts()
-
-    if (!beginDaemonAction()) return
-    // Deliberate offline from here on: failed polls of the stopping daemon must
-    // stay quiet (no unavailable overlay) until a start or a real answer.
-    deliberateDaemonStop = true
-
-    daemonActionJob = launchIO {
-      var failed = false
-      var killConfirmed = false
-      try {
-        daemonLifecycleMutex.withLock {
-          // 1) Persist the daemon's own auto-start flag while it is still
-          // readable. If this cannot be written, do not kill: service.sh would
-          // simply bring the daemon back on the next boot.
-          if (!root.writeStartJsonAutoStartDisabled()) {
-            failed = true
-            log("ERR", "kill all aborted: could not persist start.json enabled=false")
-            return@withLock
-          }
-
-          // 2) Canonical stop. `/api/stop` only schedules teardown, can be
-          // rejected while a start/stop owns the daemon, and must be confirmed
-          // before anything is killed.
-          when (stopDaemonCanonically()) {
-            CanonicalStopResult.CONFIRMED ->
-              log("OK", "kill all: daemon confirmed teardown")
-            CanonicalStopResult.UNREACHABLE ->
-              log("WARN", "kill all: daemon unreachable; root fallback only")
-            CanonicalStopResult.FAILED -> {
-              // Rejected, timed out, or never confirmed: the daemon's own
-              // iptables/program cleanup did not run, so killing its processes
-              // would leave stale rules behind and lie about the teardown.
-              failed = true
-              log("ERR", "kill all: canonical teardown not confirmed; processes left running")
-              return@withLock
-            }
-          }
-
-          // 3) Stop app-owned scans/runners so they do not keep NFQUEUE/rules alive.
-          runCatching { BlockcheckController.stop() }
-            .onFailure { log("WARN", "kill all: blockcheck stop failed: ${it.message ?: it}") }
-          runCatching { NfqwsTesterOverlayService.stop(ctx) }
-            .onFailure { log("WARN", "kill all: tester overlay stop failed: ${it.message ?: it}") }
-          runCatching { NfqwsTesterRunner(ctx).stopTester() }
-            .onFailure { log("WARN", "kill all: nfqws runner stop failed: ${it.message ?: it}") }
-
-          // 4) Root kill on exact executable paths (daemon + testers + process groups).
-          // Only a confirmed kill may publish the offline state below.
-          if (daemonProcessControl.killAll()) {
-            killConfirmed = true
-          } else {
-            failed = true
-            log("ERR", "kill all: ZDT-D processes survived TERM/KILL")
-          }
-
-          // 5) Cleanup last: a stale tester session/NFQUEUE state after its process died.
-          runCatching { NfqwsTesterRunner(ctx).stopTester() }
-            .onFailure { log("WARN", "kill all: nfqws tester cleanup failed: ${it.message ?: it}") }
-        }
-      } catch (e: CancellationException) {
-        throw e
-      } catch (e: Throwable) {
-        failed = true
-        log("ERR", "kill all error: ${e.message ?: e}")
-      } finally {
-        try {
-          if (killConfirmed) {
-            // The app itself is never killed. Confirmed kill: publish offline
-            // without the unavailable overlay and stop polling the dead daemon
-            // (a start / foreground resume restarts it). A cold-start handshake
-            // that was still running ends here, quietly. Polls that succeeded
-            // while the daemon was still stopping may have cleared the flag;
-            // re-assert it so later failures stay quiet too.
-            deliberateDaemonStop = true
-            startupJob?.cancel()
-            startupJob = null
-            _uiState.update {
-              it.copy(
-                daemonOnline = false,
-                daemonUnavailableVisible = false,
-                startup = StartupUiState.hidden(),
-              )
-            }
-            statusPollFailureCount = 0
-            runCatching { root.setCachedServiceOn(false) }
-            statusJob?.cancel()
-            statusJob = null
-            daemonLogJob?.cancel()
-            daemonLogJob = null
-            // Last app-owned process tree: the cached libsu root shell itself.
-            runCatching { root.resetRootShell() }
-              .onFailure { log("WARN", "kill all: root shell close failed: ${it.message ?: it}") }
-          } else if (currentCoroutineContext().isActive) {
-            // A failed kill (rejected stop, timeout, root scan error) must not
-            // look like a successful one: probe what is really running.
-            runCatching { restoreDaemonAfterFailedKill() }
-          }
-        } finally {
-          endDaemonAction()
-        }
-      }
-      if (failed) {
-        withContext(Dispatchers.Main.immediate) {
-          toast(str(R.string.settings_daemon_killall_failed))
         }
       }
     }
@@ -2822,6 +3101,91 @@ private fun clearDownloadedUpdateApk() {
     }
   }
 
+  private fun inferInstalledModuleComponents(): Set<String> {
+    val installed = RootBinaryComponentCatalog.moduleComponents
+      .asSequence()
+      .filter { spec -> runCatching { rootBinaryComponentRepository.isInstalled(spec) }.getOrDefault(false) }
+      .map { it.id }
+      .toMutableSet()
+    RootBinaryComponentCatalog.moduleComponents
+      .filter { it.id in installed }
+      .flatMapTo(installed) { it.dependencies }
+    return installed
+  }
+
+  private fun shouldRetainUrnetworkOnInstall(): Boolean {
+    val spec = RootBinaryComponentCatalog.urnetwork
+    return spec.supportsDevice() && (rootBinaryComponentRepository.isInstalled(spec) ||
+      root.readEnabledFlag("/data/adb/modules/ZDT-D/working_folder/urnetwork/active.json") == true)
+  }
+
+  private fun moduleSelectionWithUrnetwork(selected: Set<String>, retain: Boolean): Set<String> =
+    selectUrnetworkForModuleInstall(
+      selected = selected,
+      supportsArm64 = RootBinaryComponentCatalog.urnetwork.supportsDevice(),
+      isRussian = AppLanguageSupport.isRussianAppLanguage(root.getAppLanguageMode(), ctx.resources.configuration),
+      retain = retain,
+    )
+
+  fun refreshInstallComponentSelection() {
+    if (!isOnlineModuleDistribution()) {
+      _setup.update {
+        it.copy(
+          installComponentsResolved = true,
+          installSelectedComponents = ComponentSelectionStore.allowedStateIds,
+        )
+      }
+      return
+    }
+    if (_rootState.value != RootState.GRANTED) return
+    launchIO {
+      val retainUrnetwork = shouldRetainUrnetworkOnInstall()
+      val saved = runCatching { componentSelectionStore.read() }.getOrNull()
+      val selected = (saved ?: inferInstalledModuleComponents())
+        .intersect(ComponentSelectionStore.allowedStateIds)
+      _setup.update {
+        it.copy(
+          installComponentsResolved = true,
+          installSelectedComponents = moduleSelectionWithUrnetwork(selected, retainUrnetwork),
+          retainUrnetworkOnInstall = retainUrnetwork,
+        )
+      }
+    }
+  }
+
+  fun setInstallComponentSelected(componentId: String, selected: Boolean) {
+    if (!isOnlineModuleDistribution() || _rootState.value != RootState.GRANTED || _setup.value.installing) return
+    if (componentId !in ComponentSelectionStore.allowedStateIds) return
+    if (componentId == RootBinaryComponentCatalog.urnetwork.id && _setup.value.retainUrnetworkOnInstall) return
+    val previous = if (_setup.value.installComponentsResolved) {
+      _setup.value.installSelectedComponents
+    } else {
+      inferInstalledModuleComponents()
+    }
+    val next = previous.toMutableSet().apply {
+      val spec = RootBinaryComponentCatalog.find(componentId)
+      if (selected) {
+        add(componentId)
+        spec?.dependencies.orEmpty().forEach(::add)
+      } else {
+        remove(componentId)
+        // Keep the persisted set self-consistent: removing a dependency also removes
+        // tools that cannot work without it (currently Opera Proxy -> ByeDPI).
+        RootBinaryComponentCatalog.moduleComponents
+          .filter { componentId in it.dependencies }
+          .forEach { remove(it.id) }
+      }
+    }.toSet()
+    _setup.update { it.copy(installComponentsResolved = true, installSelectedComponents = next) }
+    launchIO {
+      componentSelectionMutex.withLock {
+        val latest = _setup.value.installSelectedComponents.intersect(ComponentSelectionStore.allowedStateIds)
+        val ok = runCatching { componentSelectionStore.writeModuleSelection(latest) }.getOrDefault(false)
+        if (!ok) log("ERR", "failed to save online component selection")
+      }
+    }
+  }
+
   fun dismissInstallZygiskConfirm() {
     _setup.update { it.copy(showZygiskInstallConfirm = false) }
   }
@@ -2834,15 +3198,24 @@ private fun clearDownloadedUpdateApk() {
 
     if (_setup.value.installing) return
     launchIO {
-      // A bundled/full installation always installs every bundled tool, but keep separately
-      // downloaded components (sing-box-lx/TGWS) in the persistent state so customize.sh can
-      // carry them across the module replacement instead of deleting them with the old bin/.
+      val selected = if (isOnlineModuleDistribution()) {
+        if (_setup.value.installComponentsResolved) {
+          _setup.value.installSelectedComponents.intersect(ComponentSelectionStore.allowedStateIds)
+        } else {
+          componentSelectionStore.read()?.intersect(ComponentSelectionStore.allowedStateIds)
+            ?: inferInstalledModuleComponents()
+        }
+      } else {
+        ComponentSelectionStore.allowedStateIds
+      }
       val selectionSaved = componentSelectionMutex.withLock {
-        componentSelectionStore.writeModuleSelection(RootBinaryComponentCatalog.moduleIds)
+        componentSelectionStore.writeModuleSelection(
+          moduleSelectionWithUrnetwork(selected, shouldRetainUrnetworkOnInstall())
+        )
       }
       if (!selectionSaved) {
         _setup.update { it.copy(installError = str(R.string.component_selection_save_failed)) }
-        log("ERR", "unable to prepare full component state before module install")
+        log("ERR", "unable to save component selection before module install")
         return@launchIO
       }
 
@@ -2853,19 +3226,40 @@ private fun clearDownloadedUpdateApk() {
       val zygiskRequestedAtStart = readZygiskInstallMarker()
 
       // The bundled build can export its embedded module when no root-manager installer is detected.
+      // The online build intentionally has no local module archive, so never offer a ZIP export there.
       if (installer == RootConfigManager.ModuleInstaller.UNKNOWN) {
-        _setup.update {
-          it.copy(
-            installing = false,
-            installerLabel = label,
-            showKsuApatchZygiskWarning = showZygiskWarning,
-            manualZipSaved = false,
-            manualZipPath = "",
-            showManualDialog = true,
-            oldVersionDetected = oldVer,
-            manualDialogText = str(R.string.mv_auto_015) +
-              str(R.string.mv_auto_016),
-          )
+        if (isOnlineModuleDistribution()) {
+          _setup.update {
+            it.copy(
+              installing = false,
+              installError = str(R.string.setup_online_module_installer_missing),
+              installOk = false,
+              installLog = moduleDistributionDiagnosticLine(),
+              installProgressPercent = 100,
+              installProgressLabel = str(R.string.setup_install_progress_failed),
+              installerLabel = label,
+              showKsuApatchZygiskWarning = showZygiskWarning,
+              manualZipSaved = false,
+              manualZipPath = "",
+              showManualDialog = false,
+              manualDialogText = "",
+              oldVersionDetected = oldVer,
+            )
+          }
+        } else {
+          _setup.update {
+            it.copy(
+              installing = false,
+              installerLabel = label,
+              showKsuApatchZygiskWarning = showZygiskWarning,
+              manualZipSaved = false,
+              manualZipPath = "",
+              showManualDialog = true,
+              oldVersionDetected = oldVer,
+              manualDialogText = str(R.string.mv_auto_015) +
+                str(R.string.mv_auto_016),
+            )
+          }
         }
         return@launchIO
       }
@@ -2895,7 +3289,14 @@ private fun clearDownloadedUpdateApk() {
         else -> RootConfigManager.PendingModuleAction.INSTALL
       }
 
-      updateInstallProgress(18, str(R.string.setup_install_progress_copying))
+      updateInstallProgress(
+        18,
+        if (isOnlineModuleDistribution()) {
+          str(R.string.prog_update_status_downloading_pct_fmt, 0)
+        } else {
+          str(R.string.setup_install_progress_copying)
+        },
+      )
 
       val (ok, out) = when (installer) {
         RootConfigManager.ModuleInstaller.MAGISK -> installViaMagisk()
@@ -2921,9 +3322,11 @@ private fun clearDownloadedUpdateApk() {
         }
       } else {
         cleanupTemporaryModuleArtifacts()
+        if (showOnlineModuleVersionMismatch(out)) return@launchIO
+        if (showOnlineModuleDownloadFailure(out)) return@launchIO
         val metamoduleInstallBlocked = hasMetamoduleInstallBlockedMarker(out)
         val zygiskInstallError = !metamoduleInstallBlocked && zygiskRequestedAtStart && hasZygiskInstallErrorMarker(out)
-        val manualExportAllowed = !metamoduleInstallBlocked && !zygiskInstallError
+        val manualExportAllowed = !isOnlineModuleDistribution() && !metamoduleInstallBlocked && !zygiskInstallError
         _setup.update {
           it.copy(
             installing = false,
@@ -2947,6 +3350,140 @@ private fun clearDownloadedUpdateApk() {
     }
   }
 
+  fun setDaemonAutoRestartEnabled(enabled: Boolean) {
+    root.setDaemonAutoRestartEnabled(enabled)
+    _appUpdate.update { it.copy(daemonAutoRestartEnabled = enabled) }
+    // Toggling is an explicit user decision: give the next failure a fresh budget.
+    resetDaemonRestartAttempts()
+    if (!enabled) cancelDaemonAutoRestartSupervisor()
+    log("OK", "daemon auto restart ${if (enabled) "enabled" else "disabled"}")
+    if (enabled) maybeAutoRestartDaemon("toggled on")
+  }
+
+
+  /**
+   * Manual "kill all ZDT-D processes". Auto-restart is disabled FIRST — both the
+   * preference and the supervisor — so nothing resurrects the daemon. The
+   * daemon's own `start.json` flag is cleared before anything dies (an offline
+   * kill must still survive a reboot), then `/api/stop` is asked to stop, its
+   * asynchronous cleanup is awaited, testers are halted, and finally the exact
+   * executable paths are killed by root.
+   */
+  fun killAllDaemonProcesses() {
+    // Disable resurrection before reserving anything: this must also happen when
+    // another manual action still owns the busy flag.
+    root.setDaemonAutoRestartEnabled(false)
+    _appUpdate.update { it.copy(daemonAutoRestartEnabled = false) }
+    cancelDaemonAutoRestartSupervisor()
+    resetDaemonRestartAttempts()
+
+    if (!beginDaemonAction()) return
+    // Deliberate offline from here on: failed polls of the stopping daemon must
+    // stay quiet (no unavailable overlay) until a start or a real answer.
+    deliberateDaemonStop = true
+
+    daemonActionJob = launchIO {
+      var failed = false
+      var killConfirmed = false
+      try {
+        daemonLifecycleMutex.withLock {
+          // 1) Persist the daemon's own auto-start flag while it is still
+          // readable. If this cannot be written, do not kill: service.sh would
+          // simply bring the daemon back on the next boot.
+          if (!root.writeStartJsonAutoStartDisabled()) {
+            failed = true
+            log("ERR", "kill all aborted: could not persist start.json enabled=false")
+            return@withLock
+          }
+
+          // 2) Canonical stop. `/api/stop` only schedules teardown, can be
+          // rejected while a start/stop owns the daemon, and must be confirmed
+          // before anything is killed.
+          when (stopDaemonCanonically()) {
+            CanonicalStopResult.CONFIRMED ->
+              log("OK", "kill all: daemon confirmed teardown")
+            CanonicalStopResult.UNREACHABLE ->
+              log("WARN", "kill all: daemon unreachable; root fallback only")
+            CanonicalStopResult.FAILED -> {
+              // Rejected, timed out, or never confirmed: the daemon's own
+              // iptables/program cleanup did not run, so killing its processes
+              // would leave stale rules behind and lie about the teardown.
+              failed = true
+              log("ERR", "kill all: canonical teardown not confirmed; processes left running")
+              return@withLock
+            }
+          }
+
+          // 3) Stop app-owned scans/runners so they do not keep NFQUEUE/rules alive.
+          runCatching { BlockcheckController.stop() }
+            .onFailure { log("WARN", "kill all: blockcheck stop failed: ${it.message ?: it}") }
+          runCatching { NfqwsTesterOverlayService.stop(ctx) }
+            .onFailure { log("WARN", "kill all: tester overlay stop failed: ${it.message ?: it}") }
+          runCatching { NfqwsTesterRunner(ctx).stopTester() }
+            .onFailure { log("WARN", "kill all: nfqws runner stop failed: ${it.message ?: it}") }
+
+          // 4) Root kill on exact executable paths (daemon + testers + process groups).
+          // Only a confirmed kill may publish the offline state below.
+          if (daemonProcessControl.killAll()) {
+            killConfirmed = true
+          } else {
+            failed = true
+            log("ERR", "kill all: ZDT-D processes survived TERM/KILL")
+          }
+
+          // 5) Cleanup last: a stale tester session/NFQUEUE state after its process died.
+          runCatching { NfqwsTesterRunner(ctx).stopTester() }
+            .onFailure { log("WARN", "kill all: nfqws tester cleanup failed: ${it.message ?: it}") }
+        }
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Throwable) {
+        failed = true
+        log("ERR", "kill all error: ${e.message ?: e}")
+      } finally {
+        try {
+          if (killConfirmed) {
+            // The app itself is never killed. Confirmed kill: publish offline
+            // without the unavailable overlay and stop polling the dead daemon
+            // (a start / foreground resume restarts it). A cold-start handshake
+            // that was still running ends here, quietly. Polls that succeeded
+            // while the daemon was still stopping may have cleared the flag;
+            // re-assert it so later failures stay quiet too.
+            deliberateDaemonStop = true
+            startupJob?.cancel()
+            startupJob = null
+            _uiState.update {
+              it.copy(
+                daemonOnline = false,
+                daemonUnavailableVisible = false,
+                startup = StartupUiState.hidden(),
+              )
+            }
+            statusPollFailureCount = 0
+            runCatching { root.setCachedServiceOn(false) }
+            statusJob?.cancel()
+            statusJob = null
+            daemonLogJob?.cancel()
+            daemonLogJob = null
+            // Last app-owned process tree: the cached libsu root shell itself.
+            runCatching { root.resetRootShell() }
+              .onFailure { log("WARN", "kill all: root shell close failed: ${it.message ?: it}") }
+          } else if (currentCoroutineContext().isActive) {
+            // A failed kill (rejected stop, timeout, root scan error) must not
+            // look like a successful one: probe what is really running.
+            runCatching { restoreDaemonAfterFailedKill() }
+          }
+        } finally {
+          endDaemonAction()
+        }
+      }
+      if (failed) {
+        withContext(Dispatchers.Main.immediate) {
+          toast(str(R.string.settings_daemon_killall_failed))
+        }
+      }
+    }
+  }
   fun dismissManualInstallDialog() {
     _setup.update { it.copy(showManualDialog = false, manualDialogText = "") }
   }
@@ -2958,6 +3495,319 @@ private fun clearDownloadedUpdateApk() {
   fun dismissMetamoduleInstallBlockedDialog() {
     _setup.update { it.copy(showMetamoduleInstallBlockedDialog = false) }
   }
+
+  private fun showOnlineModuleDownloadFailure(error: String): Boolean {
+    if (!error.startsWith(ONLINE_MODULE_DOWNLOAD_FAILED_MARKER)) return false
+    val technical = error.removePrefix(ONLINE_MODULE_DOWNLOAD_FAILED_MARKER).trimStart('\n', '\r', ' ', '\t')
+    _setup.update {
+      it.copy(
+        installing = false,
+        installError = str(R.string.setup_online_module_download_failed),
+        installLog = technical.ifBlank { moduleDistributionDiagnosticLine() },
+        installProgressPercent = 100,
+        installProgressLabel = str(R.string.setup_install_progress_failed),
+        showManualDialog = false,
+        manualDialogText = "",
+        showOnlineModuleVersionMismatchDialog = false,
+        onlineModuleVersionMismatchText = "",
+        manualZipSaved = false,
+        manualZipPath = "",
+      )
+    }
+    return true
+  }
+
+  private fun showOnlineModuleVersionMismatch(error: String): Boolean {
+    if (error.trim() != ONLINE_MODULE_VERSION_MISMATCH_MARKER) return false
+    val module = pendingOnlineModuleMismatch ?: return false
+    val moduleVersion = formatModuleBuildVersion(module)
+    val moduleVersionCode = module.versionCode?.toString() ?: "?"
+    val appBuild = readBundledModuleBuildInfo()
+    val appVersion = appBuild?.let(::formatModuleBuildVersion) ?: BuildConfig.VERSION_NAME
+    _setup.update {
+      it.copy(
+        installing = false,
+        installError = str(R.string.setup_online_module_version_mismatch_title),
+        installLog = "",
+        installProgressPercent = 100,
+        installProgressLabel = str(R.string.setup_install_progress_failed),
+        showManualDialog = false,
+        showOnlineModuleVersionMismatchDialog = true,
+        onlineModuleVersionMismatchText = str(
+          R.string.setup_online_module_version_mismatch_body,
+          moduleVersion,
+          moduleVersionCode,
+          appVersion,
+          BuildConfig.VERSION_CODE,
+        ),
+        onlineModuleFullApkDownloading = false,
+        onlineModuleFullApkDownloadPercent = 0,
+        onlineModuleFullApkError = null,
+      )
+    }
+    return true
+  }
+
+  private fun formatModuleBuildVersion(build: ModuleBuildInfo): String {
+    val version = build.versionName?.takeIf { it.isNotBlank() } ?: "?"
+    val buildNumber = build.buildNumber
+    return if (buildNumber != null) "$version #$buildNumber" else version
+  }
+
+  private fun moduleBuildsMatch(first: ModuleBuildInfo, second: ModuleBuildInfo): Boolean =
+    normalizeTagToVersion(first.versionName.orEmpty()) == normalizeTagToVersion(second.versionName.orEmpty()) &&
+      first.versionCode == second.versionCode &&
+      first.buildType?.lowercase(Locale.US) == second.buildType?.lowercase(Locale.US) &&
+      first.buildNumber == second.buildNumber
+
+  fun dismissOnlineModuleVersionMismatchDialog() {
+    if (_setup.value.onlineModuleFullApkDownloading) return
+    pendingOnlineModuleMismatch = null
+    _setup.update {
+      it.copy(
+        showOnlineModuleVersionMismatchDialog = false,
+        onlineModuleVersionMismatchText = "",
+        onlineModuleFullApkError = null,
+      )
+    }
+  }
+
+  fun downloadFullRootApkForMismatchedModule() {
+    if (!isOnlineModuleDistribution() || _setup.value.onlineModuleFullApkDownloading) return
+    val target = pendingOnlineModuleMismatch ?: return
+    val targetVersion = target.versionName?.trim().orEmpty()
+    if (targetVersion.isBlank() || target.versionCode == null || target.buildType.isNullOrBlank() || target.buildNumber == null) return
+
+    fullRootFallbackDownloadJob?.cancel()
+    fullRootFallbackDownloadJob = viewModelScope.launch(Dispatchers.IO + ceh) {
+      _setup.update {
+        it.copy(
+          onlineModuleFullApkDownloading = true,
+          onlineModuleFullApkDownloadPercent = 0,
+          onlineModuleFullApkError = null,
+        )
+      }
+      try {
+        val releaseAsset = findBundledRootApkForBuild(target)
+        val apk = downloadFullRootFallbackApk(releaseAsset.downloadUrl, releaseAsset.assetName)
+        validateFullRootFallbackApk(apk, target)
+        pendingFullRootFallbackApkPath = apk.absolutePath
+        _setup.update {
+          it.copy(
+            onlineModuleFullApkDownloading = false,
+            onlineModuleFullApkDownloadPercent = 100,
+            showOnlineModuleVersionMismatchDialog = false,
+            onlineModuleFullApkError = null,
+          )
+        }
+        if (canRequestPackageInstalls()) {
+          pendingFullRootFallbackApkPath = null
+          _appUpdateEvents.tryEmit(AppUpdateEvent.InstallApk(apk.absolutePath))
+        } else {
+          _appUpdateEvents.tryEmit(AppUpdateEvent.OpenUnknownSourcesSettings)
+        }
+      } catch (_: CancellationException) {
+        fullRootFallbackApkFile().delete()
+        _setup.update {
+          it.copy(
+            onlineModuleFullApkDownloading = false,
+            onlineModuleFullApkDownloadPercent = 0,
+          )
+        }
+      } catch (error: Throwable) {
+        pendingFullRootFallbackApkPath = null
+        fullRootFallbackApkFile().delete()
+        _setup.update {
+          it.copy(
+            onlineModuleFullApkDownloading = false,
+            onlineModuleFullApkDownloadPercent = 0,
+            onlineModuleFullApkError = str(
+              R.string.setup_online_full_apk_download_failed,
+              error.message ?: error.javaClass.simpleName,
+            ),
+          )
+        }
+      } finally {
+        fullRootFallbackDownloadJob = null
+      }
+    }
+  }
+
+  private data class FullRootReleaseAsset(
+    val assetName: String,
+    val downloadUrl: String,
+  )
+
+  private fun findBundledRootApkForBuild(target: ModuleBuildInfo): FullRootReleaseAsset {
+    val versionName = target.versionName?.trim().orEmpty()
+    val serviceBuild = target.buildType.equals("service", ignoreCase = true)
+    val expectedTag = if (serviceBuild) "service-build" else "V${normalizeTagToVersion(versionName)}"
+    val expectedAssetName = if (serviceBuild) SERVICE_FULL_ROOT_APK_ASSET_NAME else FULL_ROOT_APK_ASSET_NAME
+    val request = Request.Builder()
+      .url("https://api.github.com/repos/aneek0/ZDT-D/releases?per_page=100")
+      .header("User-Agent", "ZDT-D-Android")
+      .header("Accept", "application/vnd.github+json")
+      .build()
+    githubHttp.newCall(request).execute().use { response ->
+      check(response.isSuccessful) { "GitHub releases HTTP ${response.code}" }
+      val releases = JSONArray(response.body.string())
+      for (releaseIndex in 0 until releases.length()) {
+        val release = releases.optJSONObject(releaseIndex) ?: continue
+        if (release.optBoolean("draft", false)) continue
+        if (!release.optString("tag_name").equals(expectedTag, ignoreCase = true)) continue
+        val assets = release.optJSONArray("assets") ?: continue
+        for (assetIndex in 0 until assets.length()) {
+          val asset = assets.optJSONObject(assetIndex) ?: continue
+          if (asset.optString("name") != expectedAssetName) continue
+          val url = asset.optString("browser_download_url").trim()
+          check(isExpectedBundledRootApkUrl(url, expectedAssetName)) { "Unexpected full root APK download URL" }
+          return FullRootReleaseAsset(expectedAssetName, url)
+        }
+      }
+      error("$expectedAssetName for build ${formatModuleBuildVersion(target)} was not found")
+    }
+  }
+
+  private fun isExpectedBundledRootApkUrl(url: String, assetName: String): Boolean = runCatching {
+    val uri = Uri.parse(url)
+    uri.scheme.equals("https", ignoreCase = true) &&
+      uri.host.equals("github.com", ignoreCase = true) &&
+      uri.path.orEmpty().startsWith("/aneek0/ZDT-D/releases/download/") &&
+      uri.lastPathSegment == assetName
+  }.getOrDefault(false)
+
+  private suspend fun downloadFullRootFallbackApk(url: String, assetName: String): File {
+    check(isExpectedBundledRootApkUrl(url, assetName)) { "Unexpected full root APK download URL" }
+    val destination = fullRootFallbackApkFile().apply {
+      parentFile?.mkdirs()
+      delete()
+    }
+    val request = Request.Builder()
+      .url(url)
+      .header("User-Agent", "ZDT-D-Android")
+      .build()
+    githubHttp.newCall(request).execute().use { response ->
+      check(response.isSuccessful) { "Full root APK download HTTP ${response.code}" }
+      val body = response.body
+      val total = body.contentLength()
+      check(total != 0L && total <= MAX_FULL_ROOT_APK_BYTES) { "Invalid full root APK size: $total" }
+      body.byteStream().use { input ->
+        destination.outputStream().buffered().use { output ->
+          val buffer = ByteArray(64 * 1024)
+          var copied = 0L
+          while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = input.read(buffer)
+            if (read < 0) break
+            output.write(buffer, 0, read)
+            copied += read
+            check(copied <= MAX_FULL_ROOT_APK_BYTES) { "Full root APK exceeds the size limit" }
+            val percent = if (total > 0L) {
+              ((copied * 100L) / total).toInt().coerceIn(0, 99)
+            } else {
+              0
+            }
+            _setup.update { it.copy(onlineModuleFullApkDownloadPercent = percent) }
+          }
+        }
+      }
+      check(destination.isFile && destination.length() > 0L) { "Downloaded full root APK is empty" }
+      if (total > 0L) check(destination.length() == total) { "Downloaded full root APK is incomplete" }
+    }
+    return destination
+  }
+
+  private fun validateFullRootFallbackApk(
+    apk: File,
+    expectedBuild: ModuleBuildInfo,
+  ) {
+    val expectedVersionName = expectedBuild.versionName.orEmpty()
+    val expectedVersionCode = expectedBuild.versionCode ?: error("Expected module versionCode is missing")
+    val packageManager = ctx.packageManager
+    val archive = packageManager.getPackageArchiveInfo(apk.absolutePath, apkPackageInfoFlags())
+      ?: error("Unable to inspect downloaded full root APK")
+    check(archive.packageName == BuildConfig.APPLICATION_ID) { "Full root APK package mismatch" }
+    check(archive.longVersionCodeCompat() == expectedVersionCode.toLong()) {
+      "Full root APK versionCode mismatch"
+    }
+    check(normalizeTagToVersion(archive.versionName.orEmpty()) == normalizeTagToVersion(expectedVersionName)) {
+      "Full root APK version name mismatch"
+    }
+    val distribution = archive.applicationInfo?.metaData
+      ?.getString(APP_DISTRIBUTION_META_DATA)
+      .orEmpty()
+    check(distribution == "bundled") { "Downloaded APK is not the bundled root distribution" }
+
+    val installed = packageManager.getPackageInfo(ctx.packageName, apkPackageInfoFlags())
+    val installedSigners = apkSignerDigests(installed).toSet()
+    val archiveSigners = apkSignerDigests(archive).toSet()
+    check(installedSigners.isNotEmpty() && archiveSigners.isNotEmpty()) {
+      "Unable to read APK signing certificate"
+    }
+    check(installedSigners.intersect(archiveSigners).isNotEmpty()) {
+      "Full root APK signature does not match ZDT-D"
+    }
+    val embeddedBuild = readModuleBuildInfoFromApk(apk)
+    check(moduleBuildsMatch(embeddedBuild, expectedBuild)) {
+      "Full root APK internal module build does not match ${formatModuleBuildVersion(expectedBuild)}"
+    }
+  }
+
+  private fun readModuleBuildInfoFromApk(apk: File): ModuleBuildInfo =
+    readModuleBuildInfoFromZip(apk, "assets/module.prop", "Full root APK")
+
+  private fun readModuleBuildInfoFromZip(
+    zipFile: File,
+    entryName: String,
+    sourceLabel: String,
+  ): ModuleBuildInfo = ZipFile(zipFile).use { zip ->
+    val entry = zip.getEntry(entryName)
+      ?: error("$sourceLabel has no $entryName")
+    check(!entry.isDirectory) { "$sourceLabel $entryName is a directory" }
+    check(entry.size in 1..(128L * 1024L)) { "$sourceLabel $entryName has an invalid size" }
+    val text = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+    val build = parseModuleBuildInfo(text)
+    check(
+      !build.versionName.isNullOrBlank() &&
+        build.versionCode != null &&
+        !build.buildType.isNullOrBlank() &&
+        build.buildNumber != null
+    ) { "$sourceLabel $entryName is invalid" }
+    build
+  }
+
+  private fun apkPackageInfoFlags(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    PackageManager.GET_SIGNING_CERTIFICATES or PackageManager.GET_META_DATA
+  } else {
+    @Suppress("DEPRECATION")
+    PackageManager.GET_SIGNATURES or PackageManager.GET_META_DATA
+  }
+
+  private fun apkSignerDigests(info: PackageInfo): List<String> {
+    val certificates = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+      val signingInfo = info.signingInfo ?: return emptyList()
+      if (signingInfo.hasMultipleSigners()) signingInfo.apkContentsSigners.toList()
+      else signingInfo.signingCertificateHistory.toList()
+    } else {
+      @Suppress("DEPRECATION")
+      info.signatures?.toList().orEmpty()
+    }
+    return certificates.map { certificate ->
+      MessageDigest.getInstance("SHA-256")
+        .digest(certificate.toByteArray())
+        .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+    }
+  }
+
+  private fun PackageInfo.longVersionCodeCompat(): Long = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+    longVersionCode
+  } else {
+    @Suppress("DEPRECATION")
+    versionCode.toLong()
+  }
+
+  private fun fullRootFallbackApkFile(): File =
+    File(ctx.cacheDir, "online-module-full-fallback/$FULL_ROOT_APK_ASSET_NAME")
 
   fun retryInstallWithoutZygisk() {
     if (_rootState.value != RootState.GRANTED || _setup.value.installing) return
@@ -3074,6 +3924,23 @@ private fun clearDownloadedUpdateApk() {
       log("ERR", "root required")
       return
     }
+    if (isOnlineModuleDistribution()) {
+      _setup.update {
+        it.copy(
+          installing = false,
+          installError = str(R.string.setup_online_module_installer_missing),
+          installOk = false,
+          installLog = moduleDistributionDiagnosticLine(),
+          installProgressPercent = 100,
+          installProgressLabel = str(R.string.setup_install_progress_failed),
+          showManualDialog = false,
+          manualDialogText = "",
+          manualZipSaved = false,
+          manualZipPath = "",
+        )
+      }
+      return
+    }
     if (_setup.value.installing) return
     launchIO {
       val oldVer = runCatching { root.hasOldModuleVersionWebroot() }.getOrDefault(false)
@@ -3108,6 +3975,7 @@ private fun clearDownloadedUpdateApk() {
           )
         }
       } else {
+        if (showOnlineModuleVersionMismatch(out)) return@launchIO
         _setup.update {
           it.copy(
             installing = false,
@@ -3188,12 +4056,11 @@ fi""".trimIndent()
   }
 
 
-
   // ----- Backup / Restore (working_folder) -----
-  
+
   private val backupDirPath = "/storage/emulated/0/ZDT-D_Backups"
   private val workingFolderPath = "/data/adb/modules/ZDT-D/working_folder"
-  
+
   fun refreshBackups() {
     if (_rootState.value != RootState.GRANTED) {
       _backup.update { it.copy(loading = false, items = emptyList(), error = str(R.string.mv_auto_022)) }
@@ -3219,7 +4086,7 @@ fi""".trimIndent()
           .map { it.trim() }
           .filter { it.isNotEmpty() }
           .toList()
-  
+
         val items = lines.mapNotNull { line ->
           val parts = line.split("|", limit = 2)
           if (parts.isEmpty()) return@mapNotNull null
@@ -3232,22 +4099,22 @@ fi""".trimIndent()
             createdAtText = parseBackupCreatedAtText(name),
           )
         }.sortedByDescending { it.name }
-  
+
         _backup.update { it.copy(loading = false, items = items, error = null) }
       }.onFailure { e ->
         _backup.update { it.copy(loading = false, error = str(R.string.mv_backup_list_read_error, (e.message ?: e.toString()))) }
       }
     }
   }
-  
+
   fun createBackup() {
   if (_rootState.value != RootState.GRANTED) return
   // Prevent starting another operation while one is running.
   if (_backup.value.progressVisible && !_backup.value.progressFinished) return
-  
+
   launchIO {
     showBackupProgress(title = str(R.string.mv_auto_023), text = str(R.string.mv_auto_024), percent = 0)
-  
+
     // Pre-check source.
     if (!rootPathExists(workingFolderPath)) {
       finishBackupProgress(error = str(R.string.mv_backup_settings_folder_missing, workingFolderPath))
@@ -3258,23 +4125,23 @@ fi""".trimIndent()
       finishBackupProgress(error = str(R.string.mv_auto_025))
       return@launchIO
     }
-  
+
     root.execRootSh("mkdir -p ${shQuote(backupDirPath)} 2>/dev/null || true")
-  
+
     val tsForFile = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))
     val createdAt = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"))
     val backupName = "ZDT-D_backup_${tsForFile}.zdtb"
     val dest = "${backupDirPath}/${backupName}"
-  
+
     // Stage folder (snapshot) to avoid tar warnings like "file changed as we read it"
     // and to avoid relying on tar append (-r), which is not supported by some Android tar builds.
     val tmpStage = "/data/local/tmp/zdt_backup_stage_${tsForFile}"
     val tmpTar = "${backupDirPath}/.tmp_${tsForFile}.tar"
     val warnings = mutableListOf<String>()
-  
+
     // Prepare temp locations.
     root.execRootSh("rm -rf ${shQuote(tmpStage)} 2>/dev/null || true; rm -f ${shQuote(tmpTar)} 2>/dev/null || true; mkdir -p ${shQuote(tmpStage)}")
-  
+
     // Write manifest into stage.
     val manifest = buildBackupManifest(createdAt = createdAt, dirsFull = dirsFull)
     val wrote = runCatching { root.writeTextFile("${tmpStage}/zdt_backup_manifest.json", manifest) }.getOrDefault(false)
@@ -3285,7 +4152,7 @@ fi""".trimIndent()
     }
     // Ensure manifest stays readable across different root managers / shells.
     root.execRootSh("chmod 0644 ${shQuote(tmpStage)}/zdt_backup_manifest.json 2>/dev/null || true")
-  
+
     // Compute weights for progress (based on source folders).
     val sizes = mutableMapOf<String, Long>()
     var total = 0L
@@ -3295,17 +4162,17 @@ fi""".trimIndent()
       total += sz
     }
     if (total <= 0L) total = dirsFull.size.toLong().coerceAtLeast(1L)
-  
+
     var done = 0L
-  
+
     // Copy directories into stage one by one for progress.
     for (d in dirsFull) {
       currentCoroutineContext().ensureActive()
       val name = d.substringAfterLast('/').ifBlank { "folder" }
-  
+
       val pct = ((done * 80L) / total).toInt().coerceIn(0, 80)
       _backup.update { st -> st.copy(progressText = str(R.string.mv_copying_name, name), progressPercent = pct) }
-  
+
       val rCopy = root.execRootSh("cp -a ${shQuote(d)} ${shQuote(tmpStage)}/ 2>/dev/null || cp -r ${shQuote(d)} ${shQuote(tmpStage)}/")
       if (!rCopy.isSuccess) {
         val err = (rCopy.out + rCopy.err).joinToString("\n").trim()
@@ -3314,11 +4181,11 @@ fi""".trimIndent()
         finishBackupProgress(error = str(R.string.mv_copy_error_with_detail, name, detail))
         return@launchIO
       }
-  
+
       val w = sizes[d] ?: 0L
       done += if (w > 0L) w else 1L
     }
-  
+
     _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_027), progressPercent = 85) }
     val rTar = root.execRootSh("tar -cf ${shQuote(tmpTar)} -C ${shQuote(tmpStage)} .")
     if (!rTar.isSuccess) {
@@ -3333,7 +4200,7 @@ fi""".trimIndent()
         return@launchIO
       }
     }
-  
+
     // Verify that the tar contains something besides the manifest (otherwise we produced a useless backup).
     val rHas = root.execRootSh(
       "tar -tf ${shQuote(tmpTar)} 2>/dev/null | " +
@@ -3351,7 +4218,7 @@ fi""".trimIndent()
       finishBackupProgress(error = msg.trim())
       return@launchIO
     }
-  
+
     _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_028), progressPercent = 95) }
     val gzipScript = buildString {
       append("rm -f ")
@@ -3387,7 +4254,7 @@ fi""".trimIndent()
       finishBackupProgress(error = str(R.string.mv_backup_compress_failed, detail))
       return@launchIO
     }
-  
+
     if (warnings.isNotEmpty()) {
       val first = warnings.first().lineSequence().firstOrNull()?.take(200).orEmpty()
       finishBackupProgress(text = str(R.string.mv_backup_done_with_warning, backupName), percent = 100)
@@ -3397,7 +4264,7 @@ fi""".trimIndent()
     }
     refreshBackups()
   }
-  }
+}
   fun requestBackupImport() {
     if (_rootState.value != RootState.GRANTED) {
       toast(str(R.string.mv_auto_029))
@@ -3405,7 +4272,7 @@ fi""".trimIndent()
     }
     _backupEvents.tryEmit(BackupEvent.RequestImport)
   }
-  
+
   fun onBackupImportResult(uri: Uri?) {
     if (_rootState.value != RootState.GRANTED) return
     if (uri == null) {
@@ -3413,7 +4280,7 @@ fi""".trimIndent()
       return
     }
     if (_backup.value.progressVisible && !_backup.value.progressFinished) return
-  
+
     launchIO {
       showBackupProgress(title = str(R.string.mv_auto_031), text = str(R.string.mv_auto_032), percent = 5)
       val tmp = File(ctx.cacheDir, "zdtb_import_${System.currentTimeMillis()}.zdtb")
@@ -3425,13 +4292,13 @@ fi""".trimIndent()
         } ?: return@runCatching false
         true
       }.getOrDefault(false)
-  
+
       if (!okCopy || !tmp.exists()) {
         finishBackupProgress(error = str(R.string.mv_auto_033))
         runCatching { tmp.delete() }
         return@launchIO
       }
-  
+
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_034), progressPercent = 20) }
       val v = validateBackupFile(tmp.absolutePath)
       if (!v.ok) {
@@ -3439,14 +4306,12 @@ fi""".trimIndent()
         runCatching { tmp.delete() }
         return@launchIO
       }
-  
-      root.execRootSh("mkdir -p ${shQuote(backupDirPath)} 2>/dev/null || true")
+
       val tsForFile = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))
       val name = "ZDT-D_backup_${tsForFile}_import.zdtb"
-      val dest = "${backupDirPath}/${name}"
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_036), progressPercent = 60) }
-  
-      val r = root.execRootSh("cp -f ${shQuote(tmp.absolutePath)} ${shQuote(dest)} 2>/dev/null || cat ${shQuote(tmp.absolutePath)} > ${shQuote(dest)}; chmod 0644 ${shQuote(dest)} 2>/dev/null || true")
+
+      val r = root.execRoot(publishImportedBackupCommand(tmp.absolutePath, backupDirPath, name))
       runCatching { tmp.delete() }
       if (!r.isSuccess) {
         val err = (r.out + r.err).joinToString("\n").trim()
@@ -3454,7 +4319,7 @@ fi""".trimIndent()
         finishBackupProgress(error = str(R.string.mv_backup_import_save_failed, detail))
         return@launchIO
       }
-  
+
       finishBackupProgress(text = str(R.string.mv_backup_import_done, name), percent = 100)
       refreshBackups()
     }
@@ -3507,12 +4372,10 @@ fi""".trimIndent()
         return@launchIO
       }
 
-      root.execRootSh("mkdir -p ${shQuote(backupDirPath)} 2>/dev/null || true")
       val tsForFile = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss"))
       val importedName = "ZDT-D_backup_${tsForFile}_external.zdtb"
-      val dest = "${backupDirPath}/${importedName}"
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_036), progressPercent = 70) }
-      val r = root.execRootSh("cp -f ${shQuote(tmp.absolutePath)} ${shQuote(dest)} 2>/dev/null || cat ${shQuote(tmp.absolutePath)} > ${shQuote(dest)}; chmod 0644 ${shQuote(dest)} 2>/dev/null || true")
+      val r = root.execRoot(publishImportedBackupCommand(tmp.absolutePath, backupDirPath, importedName))
       runCatching { tmp.delete() }
       if (!r.isSuccess) {
         val err = (r.out + r.err).joinToString("\n").trim()
@@ -3574,16 +4437,16 @@ fi""".trimIndent()
   fun restoreBackup(name: String, ignoreVersionCode: Boolean = false) {
     if (_rootState.value != RootState.GRANTED) return
     if (_backup.value.progressVisible && !_backup.value.progressFinished) return
-  
+
     launchIO {
       showBackupProgress(title = str(R.string.mv_auto_037), text = str(R.string.mv_auto_034), percent = 0)
       val path = "${backupDirPath}/${name}"
-  
+
       if (!rootPathExists(path)) {
         finishBackupProgress(error = str(R.string.mv_backup_file_not_found, name))
         return@launchIO
       }
-  
+
       val v = validateBackupFile(path, ignoreVersionCode = ignoreVersionCode)
       if (!v.ok) {
         // If this is a versionCode mismatch, offer "Restore anyway" in UI.
@@ -3595,7 +4458,7 @@ fi""".trimIndent()
         )
         return@launchIO
       }
-  
+
       // Stop is async: after /api/stop the processes may still be shutting down and API may temporarily reject start.
       // We must wait until /api/status confirms everything is stopped.
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_038), progressPercent = 5) }
@@ -3604,7 +4467,7 @@ fi""".trimIndent()
         finishBackupProgress(error = str(R.string.mv_auto_039))
         return@launchIO
       }
-  
+
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_040), progressPercent = 8) }
       val waitStart = System.currentTimeMillis()
       val waitTimeoutMs = 30_000L
@@ -3624,14 +4487,14 @@ fi""".trimIndent()
         finishBackupProgress(error = str(R.string.mv_auto_041))
         return@launchIO
       }
-  
+
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_042), progressPercent = 10) }
       val wipe = root.execRootSh("rm -rf ${shQuote(workingFolderPath)} 2>/dev/null || true; mkdir -p ${shQuote(workingFolderPath)} 2>/dev/null || true")
       if (!wipe.isSuccess) {
         finishBackupProgress(error = str(R.string.mv_auto_043))
         return@launchIO
       }
-  
+
       // Extract into temp dir first to avoid polluting working_folder with manifest.
       val tmpDir = "/data/local/tmp/zdt_restore_${System.currentTimeMillis()}"
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_044), progressPercent = 20) }
@@ -3646,19 +4509,19 @@ fi""".trimIndent()
       }
       val rMf = root.execRootSh(
   "find ${shQuote(tmpDir)} -maxdepth 10 -name zdt_backup_manifest.json -type f -print -quit 2>/dev/null || true"
-  )
-  val mf = rMf.out.joinToString("\n").trim()
-  if (mf.isNotBlank()) {
+)
+val mf = rMf.out.joinToString("\n").trim()
+if (mf.isNotBlank()) {
   root.execRootSh("rm -f ${shQuote(mf)} 2>/dev/null || true")
-  }
-  
+}
+
       val dirs = listSubdirs(tmpDir)
       if (dirs.isEmpty()) {
         root.execRootSh("rm -rf ${shQuote(tmpDir)} 2>/dev/null || true")
         finishBackupProgress(error = str(R.string.mv_auto_045))
         return@launchIO
       }
-  
+
       val sizes = mutableMapOf<String, Long>()
       var total = 0L
       for (d in dirs) {
@@ -3667,15 +4530,15 @@ fi""".trimIndent()
         total += sz
       }
       if (total <= 0L) total = dirs.size.toLong().coerceAtLeast(1L)
-  
+
       var done = 0L
       for ((i, d) in dirs.withIndex()) {
         currentCoroutineContext().ensureActive()
         val folderName = d.substringAfterLast('/').ifBlank { "folder" }
-  
+
         val pct = 20 + ((done * 75L) / total).toInt().coerceIn(0, 75)
         _backup.update { st -> st.copy(progressText = str(R.string.mv_copying_name, folderName), progressPercent = pct) }
-  
+
         val rCopy = root.execRootSh("cp -a ${shQuote(d)} ${shQuote(workingFolderPath)}/ 2>/dev/null || cp -r ${shQuote(d)} ${shQuote(workingFolderPath)}/")
         if (!rCopy.isSuccess) {
           val err = (rCopy.out + rCopy.err).joinToString("\n").trim()
@@ -3684,16 +4547,14 @@ fi""".trimIndent()
           finishBackupProgress(error = str(R.string.mv_copy_error_with_detail, folderName, detail))
           return@launchIO
         }
-  
+
         val w = sizes[d] ?: 0L
         done += if (w > 0L) w else 1L
         val pct2 = 20 + ((done * 75L) / total).toInt().coerceIn(0, 75)
         _backup.update { st -> st.copy(progressText = str(R.string.mv_copied_count, i + 1, dirs.size), progressPercent = pct2) }
       }
-      root.execRootSh("rm -rf ${shQuote(tmpDir)} 2>/dev/null || true")
 
-      // Apply the theme mode stored in the backup manifest (if present and valid).
-      v.themeMode?.let { setThemeMode(it) }
+      root.execRootSh("rm -rf ${shQuote(tmpDir)} 2>/dev/null || true")
 
       // After status becomes OFF we must allow a short cool-down window before sending start.
       // Restore work can happen inside this window.
@@ -3704,7 +4565,7 @@ fi""".trimIndent()
         _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_046), progressPercent = 96) }
         delay(remain)
       }
-  
+
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_047), progressPercent = 97) }
       // Per requirement: send start only once (no retries/spam).
       val started = runCatching { api.startService() }.getOrDefault(false)
@@ -3712,34 +4573,34 @@ fi""".trimIndent()
         finishBackupProgress(error = str(R.string.mv_auto_048))
         return@launchIO
       }
-  
+
       _backup.update { st -> st.copy(progressText = str(R.string.mv_auto_049), progressPercent = 99) }
       refreshAfterBackupRestore()
       finishBackupProgress(text = str(R.string.mv_auto_049), percent = 100)
     }
   }
-  
+
   private suspend fun refreshAfterBackupRestore() {
     lastStatusFetchAtMs = 0L
     lastProgramsFetchAtMs = 0L
-  
+
     val delays = listOf(0L, 800L, 2_000L)
     for (waitMs in delays) {
       if (waitMs > 0L) delay(waitMs)
       currentCoroutineContext().ensureActive()
-  
+
       runCatching { fetchAndUpdateStatus(force = true) }
         .onFailure { log("ERR", "restore status refresh failed: ${it.message ?: it}") }
-  
+
       lastProgramsFetchAtMs = 0L
       runCatching { refreshProgramsNow(force = true) }
         .onFailure { log("ERR", "restore programs refresh failed: ${it.message ?: it}") }
-  
+
       runCatching { refreshDaemonSettingsNow() }
         .onFailure { log("ERR", "restore settings refresh failed: ${it.message ?: it}") }
     }
   }
-  
+
   fun deleteBackup(name: String) {
     if (_rootState.value != RootState.GRANTED) return
     launchIO {
@@ -3749,7 +4610,7 @@ fi""".trimIndent()
       refreshBackups()
     }
   }
-  
+
   fun shareBackup(name: String) {
     if (_rootState.value != RootState.GRANTED) return
     launchIO {
@@ -3769,7 +4630,7 @@ fi""".trimIndent()
       _backupEvents.tryEmit(BackupEvent.ShareFile(outFile.absolutePath, "application/octet-stream"))
     }
   }
-  
+
   fun closeBackupProgress() {
     _backup.update { st ->
       st.copy(
@@ -3784,7 +4645,8 @@ fi""".trimIndent()
       )
     }
   }
-  
+
+
   // ----- Program updates (zapret / zapret2 / mihomo / mieru / opera-proxy) -----
 
   fun resetProgramUpdatesUi() {
@@ -3862,6 +4724,7 @@ fi""".trimIndent()
       )
     }
   }
+
 
   fun loadZapret2Releases() {
     if (_rootState.value != RootState.GRANTED) return
@@ -4097,10 +4960,12 @@ fi""".trimIndent()
     }
   }
 
+
   fun checkZapret2Now() {
     if (_rootState.value != RootState.GRANTED) return
     launchIO { if ("nfqws2" in refreshInstalledUpdaterComponentIds()) checkZapret2Internal() }
   }
+
 
   fun updateZapret2Now() {
     if (_rootState.value != RootState.GRANTED) return
@@ -4136,7 +5001,6 @@ fi""".trimIndent()
     if (_rootState.value != RootState.GRANTED) return
     launchIO { if ("operaproxy" in refreshInstalledUpdaterComponentIds()) updateOperaProxyInternal() }
   }
-
 
 
   private suspend fun checkZapret2Internal() {
@@ -4302,7 +5166,6 @@ fi""".trimIndent()
       )
     }
   }
-
 
   private suspend fun updateZapret2Internal() {
     val stBefore = _programUpdates.value.zapret2
@@ -4892,6 +5755,9 @@ fi""".trimIndent()
     return null
   }
 
+  private suspend fun fetchLatestZapretAsset(): Pair<String, String>? {
+    return fetchLatestAsset(ReleaseAssetSpec(repo = "bol-van/zapret", assetPrefix = "zapret-v", assetSuffix = ".zip"))
+  }
 
   private suspend fun fetchLatestZapret2Asset(): Pair<String, String>? {
     return fetchLatestAsset(ReleaseAssetSpec(repo = "bol-van/zapret2", assetPrefix = "zapret2-v", assetSuffix = ".zip"))
@@ -5564,6 +6430,9 @@ fi""".trimIndent()
   }
 
   private suspend fun exportModuleZipToSdcard(): Triple<Boolean, String, String> {
+    if (isOnlineModuleDistribution()) {
+      return Triple(false, "manual module export is disabled for the online distribution\n${moduleDistributionDiagnosticLine()}", "")
+    }
     val (cacheZip, copyError) = acquireModuleZipToCache()
     if (copyError != null || cacheZip == null) {
       return Triple(false, copyError ?: "module archive acquisition failed without details", "")
@@ -5591,7 +6460,14 @@ fi""".trimIndent()
   private suspend fun stageModuleZipToTmp(
     normalizeForStrictZipInstaller: Boolean = false,
   ): Pair<Boolean, String> {
-    updateInstallProgress(22, str(R.string.setup_install_progress_copying))
+    updateInstallProgress(
+      22,
+      if (isOnlineModuleDistribution()) {
+        str(R.string.prog_update_status_downloading_pct_fmt, 0)
+      } else {
+        str(R.string.setup_install_progress_copying)
+      },
+    )
     // Copy assets/zdt_module.zip to cache, verify the protected archive,
     // optionally normalize the same temporary copy for strict ZIP parsers,
     // then stage it for the selected root manager.
@@ -5777,12 +6653,11 @@ fi""".trimIndent()
       .put("app_version", BuildConfig.VERSION_NAME)
       .put("app_version_code", readInstalledModuleVersionCode() ?: readBundledModuleVersionCode() ?: BuildConfig.VERSION_CODE)
       .put("folders", folders)
-      .put("theme_mode", root.getThemeMode())
 
     return obj.toString(2)
   }
 
-  private data class BackupValidation(val ok: Boolean, val error: String? = null, val versionMismatch: Boolean = false, val themeMode: String? = null)
+  private data class BackupValidation(val ok: Boolean, val error: String? = null, val versionMismatch: Boolean = false)
 
   private data class BackupArchiveReadResult(
     val entries: List<String>,
@@ -6077,9 +6952,7 @@ fi""".trimIndent()
       )
     }
 
-    val themeFromBackup = manifestObj.optString("theme_mode", "").trim().lowercase()
-    val themeMode = if (themeFromBackup in setOf("system", "light", "dark", "amoled")) themeFromBackup else null
-    return BackupValidation(true, null, themeMode = themeMode)
+    return BackupValidation(true, null)
   }
 
 private fun shQuote(s: String): String {
@@ -6088,31 +6961,261 @@ private fun shQuote(s: String): String {
 
   private data class ModuleZipVerification(val ok: Boolean, val message: String)
 
+  private data class ModuleDistributionSnapshot(
+    val buildMode: String,
+    val manifestMode: String,
+    val buildUsesOnlineModule: Boolean,
+  ) {
+    val usesOnlineModule: Boolean
+      get() = buildUsesOnlineModule || buildMode == "online" || manifestMode == "online"
+  }
+
+  @Suppress("DEPRECATION")
+  private fun moduleDistributionSnapshot(): ModuleDistributionSnapshot {
+    val buildMode = BuildConfig.DISTRIBUTION_MODE.trim().lowercase(Locale.US)
+    val manifestMode = runCatching {
+      ctx.packageManager
+        .getApplicationInfo(ctx.packageName, PackageManager.GET_META_DATA)
+        .metaData
+        ?.getString(APP_DISTRIBUTION_META_DATA)
+        .orEmpty()
+        .trim()
+        .lowercase(Locale.US)
+    }.getOrDefault("")
+    return ModuleDistributionSnapshot(
+      buildMode = buildMode,
+      manifestMode = manifestMode,
+      buildUsesOnlineModule = BuildConfig.USES_ONLINE_MODULE,
+    )
+  }
+
+  private fun isOnlineModuleDistribution(): Boolean {
+    val snapshot = moduleDistributionSnapshot()
+    if (snapshot.manifestMode.isNotBlank() && snapshot.manifestMode != snapshot.buildMode) {
+      log(
+        "WARN",
+        "APK distribution mismatch: build=${snapshot.buildMode} manifest=${snapshot.manifestMode} " +
+          "usesOnline=${snapshot.buildUsesOnlineModule}",
+      )
+    }
+    if (snapshot.buildUsesOnlineModule != (snapshot.buildMode == "online")) {
+      log(
+        "WARN",
+        "BuildConfig online-module mismatch: distribution=${snapshot.buildMode} " +
+          "usesOnline=${snapshot.buildUsesOnlineModule}",
+      )
+    }
+    return snapshot.usesOnlineModule
+  }
+
+  private fun moduleDistributionDiagnosticLine(snapshot: ModuleDistributionSnapshot = moduleDistributionSnapshot()): String =
+    "distribution build=${snapshot.buildMode.ifBlank { "?" }} " +
+      "manifest=${snapshot.manifestMode.ifBlank { "?" }} " +
+      "usesOnline=${snapshot.buildUsesOnlineModule} effectiveOnline=${snapshot.usesOnlineModule}"
+
+  private fun onlineModuleFailure(
+    detail: String,
+    snapshot: ModuleDistributionSnapshot = moduleDistributionSnapshot(),
+  ): Pair<File?, String?> {
+    val technical = buildString {
+      append(ONLINE_MODULE_DOWNLOAD_FAILED_MARKER)
+      append('\n')
+      append("Online module acquisition failed: ")
+      append(detail.ifBlank { "unknown error" })
+      append('\n')
+      append(moduleDistributionDiagnosticLine(snapshot))
+      append('\n')
+      append("source=")
+      append(ONLINE_MODULE_URL)
+    }
+    return null to technical
+  }
+
   private suspend fun acquireModuleZipToCache(): Pair<File?, String?> {
     val cacheZip = File(ctx.cacheDir, "zdt_module.zip")
-    runCatching { cacheZip.delete() }
-    val input = runCatching { ctx.assets.open("zdt_module.zip") }.getOrElse { error ->
-      return null to buildString {
-        append("bundled module asset zdt_module.zip is unavailable: ")
-        append(error.message ?: error.toString())
-      }
-    }
-    val copyError = runCatching {
-      input.use { source ->
-        cacheZip.outputStream().buffered().use { output -> source.copyTo(output) }
-      }
-      check(cacheZip.isFile && cacheZip.length() > 0L) { "cached bundled module archive is empty" }
-    }.exceptionOrNull()
-    if (copyError != null) {
+    val distribution = moduleDistributionSnapshot()
+    if (!distribution.usesOnlineModule) {
       runCatching { cacheZip.delete() }
-      return null to buildString {
-        append("unable to copy bundled module archive to app cache: ")
-        append(copyError.message ?: copyError.toString())
+      val input = runCatching { ctx.assets.open("zdt_module.zip") }.getOrElse { error ->
+        return null to buildString {
+          append("bundled module asset zdt_module.zip is unavailable: ")
+          append(error.message ?: error.toString())
+          append('\n')
+          append(moduleDistributionDiagnosticLine(distribution))
+        }
       }
+      val copyError = runCatching {
+        input.use { source ->
+          cacheZip.outputStream().buffered().use { output -> source.copyTo(output) }
+        }
+        check(cacheZip.isFile && cacheZip.length() > 0L) { "cached bundled module archive is empty" }
+      }.exceptionOrNull()
+      if (copyError != null) {
+        runCatching { cacheZip.delete() }
+        return null to buildString {
+          append("unable to copy bundled module archive to app cache: ")
+          append(copyError.message ?: copyError.toString())
+          append('\n')
+          append(moduleDistributionDiagnosticLine(distribution))
+        }
+      }
+      return cacheZip to null
+    }
+
+    if (distribution.buildMode != "online" || distribution.manifestMode != "online" || !distribution.buildUsesOnlineModule) {
+      log("WARN", "Online module fallback selected because distribution markers disagree: ${moduleDistributionDiagnosticLine(distribution)}")
+    }
+    pendingOnlineModuleMismatch = null
+
+    val (metadata, metadataError) = readOnlineModuleMetadata()
+    if (metadata == null) {
+      return onlineModuleFailure(
+        "online module metadata is missing or invalid: ${metadataError ?: "unknown metadata error"}",
+        distribution,
+      )
+    }
+
+    runCatching { cacheZip.delete() }
+    val part = File(ctx.cacheDir, "zdt_module.zip.part")
+    runCatching { part.delete() }
+    updateInstallProgress(22, str(R.string.prog_update_status_downloading_pct_fmt, 0))
+
+    // Technical_Assets keeps a stable asset name across builds. Add a cache buster so an
+    // intermediate CDN/proxy cannot hand an older zdt_module.zip to a newer online APK.
+    val downloadUrl = "${metadata.url}?ts=${System.currentTimeMillis()}"
+    val request = Request.Builder()
+      .url(downloadUrl)
+      .header("User-Agent", "ZDT-D-Android")
+      .header("Accept", "application/octet-stream")
+      .header("Cache-Control", "no-cache, no-store")
+      .header("Pragma", "no-cache")
+      .build()
+
+    val downloadError = runCatching {
+      githubHttp.newCall(request).execute().use { response ->
+        check(response.isSuccessful) { "module download HTTP ${response.code}" }
+        val body = response.body
+        val reportedSize = body.contentLength()
+        check(reportedSize <= 0L || reportedSize <= MAX_ONLINE_MODULE_BYTES) {
+          "online module archive exceeds the size limit: $reportedSize"
+        }
+        body.byteStream().use { inputStream ->
+          part.outputStream().buffered().use { output ->
+            val buffer = ByteArray(64 * 1024)
+            var copied = 0L
+            while (true) {
+              currentCoroutineContext().ensureActive()
+              val read = inputStream.read(buffer)
+              if (read < 0) break
+              output.write(buffer, 0, read)
+              copied += read
+              check(copied <= MAX_ONLINE_MODULE_BYTES) { "online module archive exceeds the size limit" }
+              val percent = if (reportedSize > 0L) {
+                ((copied * 100L) / reportedSize).toInt().coerceIn(0, 100)
+              } else {
+                0
+              }
+              updateInstallProgress(
+                percent = 22 + ((percent * 20) / 100),
+                label = str(R.string.prog_update_status_downloading_pct_fmt, percent),
+              )
+            }
+          }
+        }
+      }
+      check(part.isFile && part.length() > 0L) { "downloaded online module archive is empty" }
+      val (moduleBuild, inspectError) = readModuleBuildInfoFromNormalizedModuleCopy(part)
+      check(moduleBuild != null) { inspectError ?: "module.prop is missing from the downloaded module archive" }
+      val appBuild = readBundledModuleBuildInfo()
+        ?: error("online installer internal module.prop is missing or invalid")
+      if (!moduleBuildsMatch(moduleBuild, appBuild)) {
+        throw OnlineModuleVersionMismatchException(moduleBuild)
+      }
+      check(moduleBuild.versionName == metadata.moduleVersion && moduleBuild.versionCode == metadata.moduleVersionCode) {
+        "downloaded module version does not match online installer metadata"
+      }
+      check(part.length() == metadata.size) {
+        "module size mismatch: expected=${metadata.size} actual=${part.length()}"
+      }
+      val actualSha = sha256Hex(part)
+      check(actualSha.equals(metadata.sha256, ignoreCase = true)) {
+        "module SHA-256 mismatch: expected=${metadata.sha256} actual=$actualSha"
+      }
+      pendingOnlineModuleMismatch = null
+      if (cacheZip.exists()) check(cacheZip.delete()) { "unable to replace cached module archive" }
+      check(part.renameTo(cacheZip)) { "unable to finalize downloaded module archive" }
+    }.exceptionOrNull()
+
+    if (downloadError != null) {
+      runCatching { part.delete() }
+      if (downloadError is CancellationException) throw downloadError
+      if (downloadError is OnlineModuleVersionMismatchException) {
+        pendingOnlineModuleMismatch = downloadError.moduleBuild
+        return null to ONLINE_MODULE_VERSION_MISMATCH_MARKER
+      }
+      return onlineModuleFailure(downloadError.message ?: downloadError.toString(), distribution)
     }
     return cacheZip to null
   }
 
+  private data class OnlineModuleMetadata(
+    val url: String,
+    val sha256: String,
+    val size: Long,
+    val moduleVersion: String,
+    val moduleVersionCode: Int,
+  )
+
+  private fun readOnlineModuleMetadata(): Pair<OnlineModuleMetadata?, String?> = runCatching {
+    val props = Properties()
+    ctx.assets.open("metadata/zdt_module.cache").use { input -> props.load(input) }
+    val url = props.getProperty("onlineUrl")?.trim().orEmpty()
+    val sha = props.getProperty("sha256")?.trim()?.lowercase(Locale.US).orEmpty()
+    val size = props.getProperty("size")?.trim()?.toLongOrNull() ?: 0L
+    val moduleVersion = props.getProperty("moduleVersion")?.trim().orEmpty()
+    val moduleVersionCode = props.getProperty("moduleVersionCode")?.trim()?.toIntOrNull() ?: 0
+    check(url == ONLINE_MODULE_URL) {
+      "unexpected or missing onlineUrl"
+    }
+    check(sha.matches(Regex("[0-9a-f]{64}"))) { "invalid or missing sha256" }
+    check(size > 0L) { "invalid or missing size" }
+    check(moduleVersion.isNotBlank()) { "moduleVersion is missing" }
+    check(moduleVersionCode > 0) { "moduleVersionCode is missing or invalid" }
+    OnlineModuleMetadata(url, sha, size, moduleVersion, moduleVersionCode)
+  }.fold(
+    onSuccess = { it to null },
+    onFailure = { null to (it.message ?: it.toString()) },
+  )
+
+  /**
+   * The module ZIP intentionally has a fake encrypted flag in its central directory.
+   * Keep the downloaded archive byte-identical for its SHA-256 check and installation.
+   * Clear only the fake flag in a disposable copy, then inspect module.prop with
+   * the platform ZIP implementation. The downloaded archive remains byte-identical
+   * for its SHA-256 verification and for Magisk installation.
+   */
+  private fun readModuleBuildInfoFromNormalizedModuleCopy(
+    zipFile: File,
+  ): Pair<ModuleBuildInfo?, String?> {
+    val inspectionZip = File(ctx.cacheDir, "zdt_module_version_check.zip")
+    runCatching { inspectionZip.delete() }
+    return try {
+      runCatching {
+        zipFile.copyTo(inspectionZip, overwrite = true)
+        clearFakeEncryptedCentralDirectoryFlagsInPlace(inspectionZip)
+      }.getOrElse {
+        return null to "Unable to prepare the protected module archive for version inspection: ${it.message ?: it}"
+      }
+      runCatching {
+        readModuleBuildInfoFromZip(inspectionZip, "module.prop", "Downloaded module archive")
+      }.fold(
+        onSuccess = { it to null },
+        onFailure = { null to (it.message ?: it.toString()) },
+      )
+    } finally {
+      runCatching { inspectionZip.delete() }
+    }
+  }
 
   private fun cleanupTemporaryModuleArtifacts() {
     listOf(
@@ -6686,33 +7789,27 @@ private fun shQuote(s: String): String {
   fun toggleService() {
     val snapshot = _uiState.value
     if (snapshot.busy) return
-    val on = ApiModels.isServiceOn(snapshot.status)
+    val wasOn = ApiModels.isServiceOn(snapshot.status)
 
     // Publish the transition synchronously, before the IO coroutine is
     // scheduled. Home can immediately animate STARTING/STOPPING on touch.
     _uiState.update { it.copy(busy = true) }
+
     launchIO {
       try {
-        if (!on) {
-          if (isNfqwsTesterLockActive()) {
-            withContext(Dispatchers.Main.immediate) {
-              toast(str(R.string.nfqws_tester_service_blocked_start))
-            }
-            log("ERR", "start blocked: nfqws tester session is active")
-            return@launchIO
+        if (!wasOn && isNfqwsTesterLockActive()) {
+          withContext(Dispatchers.Main.immediate) {
+            toast(str(R.string.nfqws_tester_service_blocked_start))
           }
-          // App-list overlap is not checked here: assignment stays free and the
-          // daemon refuses to start when two enabled lists share an app.
+          log("ERR", "start blocked: nfqws tester session is active")
+          return@launchIO
         }
-        // Both endpoints only acknowledge an async request: the real outcome
-        // arrives through the authoritative status fetch in `finally`, which
-        // also owns the cached tile/widget state.
-        val ok = if (on) api.stopService() else api.startService()
-        val request = if (on) "/api/stop" else "/api/start"
+        val ok = if (wasOn) api.stopService() else api.startService()
+        if (ok) root.setCachedServiceOn(!wasOn)
         if (ok) {
-          log("INFO", "$request: ${str(if (on) R.string.home_power_stopping else R.string.home_power_starting)}")
+          log("OK", str(if (wasOn) R.string.log_service_stopped else R.string.log_service_started))
         } else {
-          log("ERR", "$request failed")
+          log("ERR", if (wasOn) "/api/stop failed" else "/api/start failed")
         }
       } catch (e: Throwable) {
         log("ERR", "toggle failed: ${e.message ?: e}")
@@ -7080,6 +8177,7 @@ private fun shQuote(s: String): String {
     "byedpi",
     "sing-box",
     "sing-box-lx",
+    "hysteria2",
     "wireproxy",
     "myproxy",
     "myprogram",
@@ -7092,6 +8190,20 @@ private fun shQuote(s: String): String {
   )
 
   private fun normalizedProfileNameForGuard(name: String): String = name.trim().lowercase(Locale.ROOT)
+
+  private fun findProfileNameOwnerAcrossPrograms(
+    programs: List<ApiModels.Program>,
+    requestedName: String,
+    excludeProgramId: String,
+  ): ApiModels.Program? {
+    val needle = normalizedProfileNameForGuard(requestedName)
+    if (needle.isEmpty()) return null
+    return programs.firstOrNull { program ->
+      program.id in guardedProfileProgramIds &&
+        program.id != excludeProgramId &&
+        program.profiles.any { normalizedProfileNameForGuard(it.name) == needle }
+    }
+  }
 
   private fun nextGlobalProfileName(programId: String, programs: List<ApiModels.Program>): String {
     val used = programs
@@ -7169,7 +8281,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun createNextProfile(programId: String, onDone: (String?) -> Unit = {}) {
+  fun createNextProfile(programId: String, onDone: (String?) -> Unit) {
     launchIO {
       val guardPrograms = freshestProgramsForProfileGuard()
       val requestedName = if (programId in guardedProfileProgramIds) nextGlobalProfileName(programId, guardPrograms) else ""
@@ -7197,10 +8309,20 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun createNamedProfile(programId: String, profile: String, onDone: (String?) -> Unit = {}) {
+  fun createNamedProfile(programId: String, profile: String, onDone: (String?) -> Unit) {
     launchIO {
       val p = profile.trim()
-      val before = uiState.value.programs.firstOrNull { it.id == programId }?.profiles?.map { it.name }?.toSet().orEmpty()
+      val guardPrograms = freshestProgramsForProfileGuard()
+      if (programId in guardedProfileProgramIds) {
+        val owner = findProfileNameOwnerAcrossPrograms(guardPrograms, p, excludeProgramId = programId)
+        if (owner != null) {
+          log("ERR", "$programId: profile '$p' already exists in ${owner.id}")
+          withContext(Dispatchers.Main.immediate) { onDone(null) }
+          return@launchIO
+        }
+      }
+
+      val before = guardPrograms.firstOrNull { it.id == programId }?.profiles?.map { it.name }?.toSet().orEmpty()
       val ok = runCatching { api.createProfile(programId, p) }.getOrDefault(false)
       if (!ok) {
         log("ERR", "$programId: create profile '$p' failed")
@@ -7222,7 +8344,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun createSingBoxServer(profile: String, server: String, onDone: (String?) -> Unit = {}) {
+  fun createSingBoxServer(profile: String, server: String, onDone: (String?) -> Unit) {
     launchIO {
       val safeProfile = profile.trim()
       val safeServer = server.trim()
@@ -7237,7 +8359,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun deleteSingBoxServer(profile: String, server: String, onDone: (Boolean) -> Unit = {}) {
+  fun deleteSingBoxServer(profile: String, server: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProfile = profile.trim()
       val safeServer = server.trim()
@@ -7251,7 +8373,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun createSingBoxServer(programId: String, profile: String, server: String, onDone: (String?) -> Unit = {}) {
+  fun createSingBoxServer(programId: String, profile: String, server: String, onDone: (String?) -> Unit) {
     launchIO {
       val safeProgram = programId.trim()
       val safeProfile = profile.trim()
@@ -7267,7 +8389,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun deleteSingBoxServer(programId: String, profile: String, server: String, onDone: (Boolean) -> Unit = {}) {
+  fun deleteSingBoxServer(programId: String, profile: String, server: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProgram = programId.trim()
       val safeProfile = profile.trim()
@@ -7283,7 +8405,7 @@ private fun shQuote(s: String): String {
   }
 
 
-  fun validateSingBoxLxConfig(configText: String, onDone: (String?) -> Unit = {}) {
+  fun validateSingBoxLxConfig(configText: String, onDone: (String?) -> Unit) {
     launchIO {
       val error = runCatching { api.validateSingBoxLxConfig(configText) }
         .getOrElse { it.message ?: it.toString() }
@@ -7291,7 +8413,36 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun createWireProxyServer(profile: String, server: String, onDone: (String?) -> Unit = {}) {
+  fun createHysteria2Server(profile: String, server: String, onDone: (String?) -> Unit) {
+    launchIO {
+      val safeProfile = profile.trim()
+      val safeServer = server.trim()
+      val ok = runCatching { api.createHysteria2Server(safeProfile, safeServer) }.getOrDefault(false)
+      if (ok) {
+        log("OK", "hysteria2/$safeProfile/$safeServer created (apply after stop/start)")
+        withContext(Dispatchers.Main.immediate) { onDone(safeServer) }
+      } else {
+        log("ERR", "hysteria2/$safeProfile/$safeServer create failed")
+        withContext(Dispatchers.Main.immediate) { onDone(null) }
+      }
+    }
+  }
+
+  fun deleteHysteria2Server(profile: String, server: String, onDone: (Boolean) -> Unit) {
+    launchIO {
+      val safeProfile = profile.trim()
+      val safeServer = server.trim()
+      val ok = runCatching { api.deleteHysteria2Server(safeProfile, safeServer) }.getOrDefault(false)
+      if (ok) {
+        log("OK", "hysteria2/$safeProfile/$safeServer deleted")
+      } else {
+        log("ERR", "hysteria2/$safeProfile/$safeServer delete failed")
+      }
+      withContext(Dispatchers.Main.immediate) { onDone(ok) }
+    }
+  }
+
+  fun createWireProxyServer(profile: String, server: String, onDone: (String?) -> Unit) {
     launchIO {
       val safeProfile = profile.trim()
       val requested = server.trim()
@@ -7330,7 +8481,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun deleteWireProxyServer(profile: String, server: String, onDone: (Boolean) -> Unit = {}) {
+  fun deleteWireProxyServer(profile: String, server: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProfile = profile.trim()
       val safeServer = server.trim()
@@ -7344,7 +8495,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun uploadMyProgramBin(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit = {}) {
+  fun uploadMyProgramBin(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProfile = URLEncoder.encode(profile.trim(), "UTF-8")
       val ok = runCatching {
@@ -7355,7 +8506,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun deleteMyProgramBin(profile: String, filename: String, onDone: (Boolean) -> Unit = {}) {
+  fun deleteMyProgramBin(profile: String, filename: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProfile = URLEncoder.encode(profile.trim(), "UTF-8")
       val safeFile = URLEncoder.encode(filename.trim(), "UTF-8")
@@ -7367,7 +8518,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun applyMyProgramProfile(profile: String, onDone: (Boolean) -> Unit = {}) {
+  fun applyMyProgramProfile(profile: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val safeProfile = URLEncoder.encode(profile.trim(), "UTF-8")
       val ok = runCatching {
@@ -7379,31 +8530,44 @@ private fun shQuote(s: String): String {
   }
 
 
-  fun uploadOpenVpnConfig(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit = {}) {
+  fun uploadOpenVpnConfig(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit) {
     launchIO {
-      val safeProfile = profile.trim()
-      val ok = runCatching {
-        api.uploadOpenVpnConfig(safeProfile, filename, file)
-      }.getOrDefault(false)
-      if (ok) log("OK", "openvpn/$safeProfile/client.ovpn uploaded (apply after stop/start)")
-      else log("ERR", "openvpn/$safeProfile/client.ovpn upload failed")
+      val ok = sendVpnConfig(profile, VpnConfigFile.OPENVPN, filename, file)
       withContext(Dispatchers.Main.immediate) { onDone(ok) }
     }
   }
 
-  fun uploadAmneziaWgConfig(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit = {}) {
+  fun uploadAmneziaWgConfig(profile: String, filename: String, file: File, onDone: (Boolean) -> Unit) {
     launchIO {
-      val safeProfile = profile.trim()
-      val ok = runCatching {
-        api.uploadAmneziaWgConfig(safeProfile, filename, file)
-      }.getOrDefault(false)
-      if (ok) log("OK", "amneziawg/$safeProfile/client.conf uploaded (apply after stop/start)")
-      else log("ERR", "amneziawg/$safeProfile/client.conf upload failed")
+      val ok = sendVpnConfig(profile, VpnConfigFile.AMNEZIAWG, filename, file)
       withContext(Dispatchers.Main.immediate) { onDone(ok) }
     }
   }
 
-  fun loadText(path: String, onDone: (String?) -> Unit = {}) {
+  suspend fun uploadVpnConfigText(profile: String, fileType: VpnConfigFile, text: String): Boolean =
+    uploadVpnConfigDocument(
+      text,
+      stage = { normalized ->
+        val suffix = ".${fileType.fileName.substringAfterLast('.')}"
+        ExternalTextImport.writeUtf8Temp(ctx, "vpn_config_", suffix, normalized).getOrThrow()
+      },
+      send = { file -> sendVpnConfig(profile, fileType, fileType.fileName, file) },
+    )
+
+  private fun sendVpnConfig(profile: String, fileType: VpnConfigFile, filename: String, file: File): Boolean {
+    val safeProfile = profile.trim()
+    val ok = runCatching {
+      when (fileType) {
+        VpnConfigFile.OPENVPN -> api.uploadOpenVpnConfig(safeProfile, filename, file)
+        VpnConfigFile.AMNEZIAWG -> api.uploadAmneziaWgConfig(safeProfile, filename, file)
+      }
+    }.getOrDefault(false)
+    val target = "${fileType.name.lowercase(Locale.ROOT)}/$safeProfile/${fileType.fileName}"
+    if (ok) log("OK", "$target uploaded (apply after stop/start)") else log("ERR", "$target upload failed")
+    return ok
+  }
+
+  fun loadText(path: String, onDone: (String?) -> Unit) {
     launchIO {
       val content = runCatching { api.getTextContent(path) }.getOrNull()
       if (content == null) log("ERR", "$path: load failed")
@@ -7411,7 +8575,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun loadRootTextFile(path: String, onDone: (String?) -> Unit = {}) {
+  fun loadRootTextFile(path: String, onDone: (String?) -> Unit) {
     launchIO {
       val target = RemoteControlCenter.target.value
       val content = runCatching {
@@ -7422,7 +8586,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun saveText(path: String, content: String, onDone: (Boolean) -> Unit = {}) {
+  fun saveText(path: String, content: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val ok = runCatching { api.putTextContent(path, content) }.getOrDefault(false)
       if (ok) {
@@ -7437,7 +8601,28 @@ private fun shQuote(s: String): String {
     }
   }
 
-  fun saveRootTextFile(path: String, content: String, onDone: (Boolean) -> Unit = {}) {
+  fun saveAppListResolvingConflicts(
+    targetPath: String,
+    targetContent: String,
+    removalsByPath: Map<String, Set<String>>,
+    onDone: (Boolean) -> Unit,
+  ) {
+    val connection = _uiState.value
+    launchIO {
+      val ok = api.saveAppListWithRemovals(
+        targetPath, targetContent, removalsByPath, connection.baseUrl, connection.token, ::log,
+      )
+      if (ok) {
+        log("OK", "$targetPath: saved and conflicts resolved")
+        if (_uiState.value.baseUrl == connection.baseUrl) {
+          beginRuntimeApplyPollingIfAppList(targetPath, "conflict-resolve")
+        }
+      }
+      withContext(Dispatchers.Main.immediate) { onDone(ok) }
+    }
+  }
+
+  fun saveRootTextFile(path: String, content: String, onDone: (Boolean) -> Unit) {
     launchIO {
       val target = RemoteControlCenter.target.value
       val ok = runCatching {
@@ -7467,6 +8652,117 @@ private fun shQuote(s: String): String {
   private fun toolReleaseSpec(componentId: String): ToolReleaseSpec? {
     val abi = ToolReleaseCatalog.currentAbi() ?: return null
     return ToolReleaseCatalog.forComponent(componentId, abi)
+  }
+
+  private fun manifestVersionPath(componentId: String): String = when (componentId) {
+    "sing-box-lx" -> "/data/adb/modules/ZDT-D/working_folder/singbox-lx/component.json"
+    "tgwsproxy" -> "/data/adb/modules/ZDT-D/working_folder/tgwsproxy/component.json"
+    else -> "/data/adb/ZDT-D/component-info/$componentId.json"
+  }
+
+  /** Installed version from the component manifest, cached in memory. */
+  private fun manifestVersion(componentId: String): String? {
+    synchronized(manifestVersionLock) {
+      manifestVersionCache[componentId]?.let { return it.takeIf { it.isNotBlank() } }
+    }
+    val raw = runCatching { root.readTextFile(manifestVersionPath(componentId)) }.getOrDefault("")
+    val version = runCatching { JSONObject(raw).optString("installed_version", "").trim() }
+      .getOrDefault("")
+      .takeIf { it.isNotBlank() }
+    if (version != null) {
+      synchronized(manifestVersionLock) { manifestVersionCache[componentId] = version }
+    }
+    return version
+  }
+
+  fun readBinaryVersions(componentId: String, onDone: (Map<String, String>) -> Unit) {
+    val names = when (componentId) {
+      "sing-box-lx" -> listOf("sing-box-lx")
+      "tgwsproxy" -> listOf("tg-ws-proxy")
+      "byedpi" -> listOf("ciadpi-zdt", "ciadpi", "bye_dpi", "byedpi")
+      else -> RootBinaryComponentCatalog.find(componentId)?.binaryNames.orEmpty()
+    }
+    if (names.isEmpty()) {
+      onDone(emptyMap())
+      return
+    }
+    synchronized(binaryVersionLock) {
+      binaryVersionCache[componentId]?.let {
+        onDone(it)
+        return
+      }
+    }
+    viewModelScope.launch {
+      val found = withContext(Dispatchers.IO) {
+        val result = LinkedHashMap<String, String>()
+
+        fun parse(name: String, text: String): String? {
+          val token = "(v?[0-9]+(?:\\.[0-9]+){1,3}(?:-[0-9A-Za-z.]+)?)"
+          val anchored: Regex? = when (name) {
+            "nfqws2" ->
+              Regex("github\\s+android\\s+version\\s+$token", RegexOption.IGNORE_CASE)
+            "openvpn" -> Regex("OpenVPN\\s+$token", RegexOption.IGNORE_CASE)
+            "torproxy" -> Regex("tor(?:\\s+version)?\\s+$token", RegexOption.IGNORE_CASE)
+            "sing-box", "sing-box-lx" ->
+              Regex("sing-box(?:-lx)?\\s+version\\s+$token", RegexOption.IGNORE_CASE)
+            "mihomo" -> Regex("mihomo\\s+$token", RegexOption.IGNORE_CASE)
+            "mieru" -> Regex("mieru(?:\\s+version)?\\s+$token", RegexOption.IGNORE_CASE)
+            "tg-ws-proxy" -> Regex("tg-ws-proxy-rs\\s+$token", RegexOption.IGNORE_CASE)
+            "awg", "amneziawg-go" ->
+              Regex("(?:awg|amneziawg-go)(?:\\s+version)?\\s+$token", RegexOption.IGNORE_CASE)
+            "byedpi", "ciadpi-zdt", "ciadpi", "bye_dpi" ->
+              Regex("(?:byedpi|ciadpi)(?:\\s+version)?\\s+$token", RegexOption.IGNORE_CASE)
+            else -> null
+          }
+          anchored?.find(text)?.let { return it.groupValues[1] }
+          // Last resort: look only at lines that mention "version".
+          val versionLine = text.lineSequence().firstOrNull { it.contains("version", ignoreCase = true) } ?: text
+          return Regex("\\b(v?[0-9]+\\.[0-9]+(?:\\.[0-9]+){0,2}(?:-[0-9A-Za-z.]+)?)\\b")
+            .find(versionLine)?.value
+        }
+
+        fun flagsFor(name: String): List<String> = when (name) {
+          "nfqws2" -> listOf("--version", "version", "-v")
+          "sing-box", "sing-box-lx", "mieru", "hysteria2" -> listOf("version", "--version", "-v")
+          "mihomo", "awg", "amneziawg-go" -> listOf("-v", "--version", "version")
+          "openvpn", "torproxy", "lyrebird", "wireproxy", "dpitunnel-cli" ->
+            listOf("--version", "version", "-v", "-version")
+          "opera-proxy" -> listOf("-version", "--version", "version", "-v")
+          "tg-ws-proxy" -> listOf("--version", "version", "-version", "-v")
+          "byedpi", "ciadpi-zdt", "ciadpi", "bye_dpi" -> listOf("-v", "--version", "version", "-version")
+          else -> listOf("--version", "version", "-v", "-version")
+        }
+
+        for (name in names) {
+          var version: String? = null
+          val flags = flagsFor(name).joinToString(" ")
+          for (dir in listOf("/data/adb/modules/ZDT-D/bin", "/data/adb/modules_update/ZDT-D/bin")) {
+            val path = "$dir/$name"
+            // One root shell per binary: test, chmod and try every flag in a
+            // single invocation instead of spawning a process per flag.
+            val script = "test -f ${shQuote(path)} || exit 1; " +
+              "chmod 0755 ${shQuote(path)} 2>/dev/null; " +
+              "for f in $flags; do timeout 3 ${shQuote(path)} \"\$f\" 2>&1; done"
+            val direct = root.execRootSh("$script || true")
+            version = parse(name, (direct.out + direct.err).joinToString("\n").trim())
+            if (version == null) {
+              val shellUser = root.execRootSh("su -lp 2000 -c ${shQuote(script)} || true")
+              version = parse(name, (shellUser.out + shellUser.err).joinToString("\n").trim())
+            }
+            if (version != null) break
+          }
+          if (version != null) result[name] = version
+        }
+        if (result.isEmpty()) {
+          manifestVersion(componentId)?.let { result[names.first()] = it }
+        }
+        if (result.isNotEmpty()) {
+          synchronized(binaryVersionLock) { binaryVersionCache[componentId] = result }
+        }
+        result
+      }
+      withContext(Dispatchers.Main.immediate) { onDone(found) }
+    }
   }
 
   fun loadToolReleases(componentId: String, onDone: (List<ToolReleaseUi>, String?) -> Unit) {
@@ -7597,7 +8893,10 @@ private fun shQuote(s: String): String {
             return@launch
           }
         }
-        val wanted = spec.binaryPath(abi, release.version)
+        // Release versions are displayed with a leading "v", but archive paths
+        // use the bare version (e.g. zapret-v72.13, not zapret-vv72.13).
+        val versionForPath = release.version.trim().removePrefix("v").removePrefix("V")
+        val wanted = spec.binaryPath(abi, versionForPath)
         val okExtract = withContext(Dispatchers.IO) {
           when (spec.archiveKind) {
             ToolArchiveKind.RAW -> runCatching { archive.copyTo(binary, overwrite = true); binary.length() > 0L }.getOrDefault(false)
@@ -7620,6 +8919,12 @@ private fun shQuote(s: String): String {
         }
         report(90, str(R.string.mv_auto_058))
         val okInstall = installBinaryAtomically(binary, "/data/adb/modules/ZDT-D/bin/${spec.installName}")
+        if (okInstall) {
+          rootBinaryComponentRepository.markVersionInstalled(componentId, versionForPath)
+          synchronized(manifestVersionLock) { manifestVersionCache.remove(componentId) }
+          synchronized(binaryVersionLock) { binaryVersionCache.remove(componentId) }
+          refreshOptionalTools()
+        }
         report(100, "")
         finish(okInstall, if (okInstall) null else str(R.string.prog_update_error_install_failed))
       } catch (e: Exception) {
@@ -7639,7 +8944,6 @@ private fun shQuote(s: String): String {
     }
   }
 
-
   fun loadConstructionProxyEndpoints(onDone: (List<ApiModels.ConstructionProxyEndpointCandidate>?) -> Unit) {
     launchIO {
       val endpoints = runCatching { api.getConstructionProxyEndpoints() }.getOrNull()
@@ -7647,7 +8951,6 @@ private fun shQuote(s: String): String {
       withContext(Dispatchers.Main.immediate) { onDone(endpoints) }
     }
   }
-
 
   fun releaseConstructionProxyEndpoint(candidate: ApiModels.ConstructionProxyEndpointCandidate, onDone: (ApiModels.ConstructionReleaseEndpointResult?) -> Unit) {
     launchIO {
@@ -7661,8 +8964,7 @@ private fun shQuote(s: String): String {
     }
   }
 
-
-  fun saveJsonData(path: String, obj: JSONObject, onDone: (Boolean) -> Unit = {}) {
+  fun saveJsonData(path: String, obj: JSONObject, onDone: (Boolean) -> Unit) {
     launchIO {
       val result = runCatching { api.putJsonData(path, obj) }
       val ok = result.getOrDefault(false)
@@ -7722,7 +9024,7 @@ fun listStrategicFiles(dir: String, onDone: (List<String>?) -> Unit) {
   }
 }
 
-fun loadStrategicText(dir: String, filename: String, onDone: (String?) -> Unit = {}) {
+fun loadStrategicText(dir: String, filename: String, onDone: (String?) -> Unit) {
   launchIO {
     val enc = URLEncoder.encode(filename, "UTF-8")
     val obj = runCatching { api.getJsonData("/api/strategic/$dir/$enc") }.getOrNull()
@@ -7731,7 +9033,7 @@ fun loadStrategicText(dir: String, filename: String, onDone: (String?) -> Unit =
   }
 }
 
-fun saveStrategicText(dir: String, filename: String, content: String, onDone: (Boolean) -> Unit = {}) {
+fun saveStrategicText(dir: String, filename: String, content: String, onDone: (Boolean) -> Unit) {
   launchIO {
     val enc = URLEncoder.encode(filename, "UTF-8")
     val payload = JSONObject().put("content", content)
@@ -7740,7 +9042,7 @@ fun saveStrategicText(dir: String, filename: String, content: String, onDone: (B
   }
 }
 
-fun deleteStrategicFile(dir: String, filename: String, onDone: (Boolean) -> Unit = {}) {
+fun deleteStrategicFile(dir: String, filename: String, onDone: (Boolean) -> Unit) {
   launchIO {
     val enc = URLEncoder.encode(filename, "UTF-8")
     val ok = runCatching { api.deletePath("/api/strategic/$dir/$enc") }.getOrDefault(false)
@@ -7748,11 +9050,36 @@ fun deleteStrategicFile(dir: String, filename: String, onDone: (Boolean) -> Unit
   }
 }
 
-fun uploadStrategicFile(dir: String, filename: String, bytes: ByteArray, onDone: (Boolean) -> Unit = {}) {
+fun uploadStrategicFile(dir: String, filename: String, bytes: ByteArray, onDone: (Boolean) -> Unit) {
   launchIO {
     val ok = runCatching { api.uploadMultipart("/api/strategic/$dir/upload", filename, bytes) }.getOrDefault(false)
     withContext(Dispatchers.Main.immediate) { onDone(ok) }
   }
+}
+
+suspend fun uploadPickedStrategicFile(dir: String, uri: Uri, textLimitBytes: Int?): StrategicUploadResult {
+  val path = "/api/strategic/$dir/upload"
+  val resolver = ctx.contentResolver
+  return uploadPickedStrategicFile(
+    cacheDir = { ctx.cacheDir },
+    readName = {
+      resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+        val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
+      }
+    },
+    readText = textLimitBytes?.let { limit ->
+      {
+        ExternalTextImport.readText(ctx, uri, maxBytes = limit).getOrElse { failure ->
+          if (failure is CancellationException) throw failure
+          null
+        }
+      }
+    },
+    openBinary = { resolver.openInputStream(uri) },
+    uploadText = { name, bytes -> api.uploadMultipart(path, name, bytes) },
+    uploadBinary = { name, file -> api.uploadMultipart(path, name, file) },
+  )
 }
 
 fun listStrategicVariants(programId: String, onDone: (List<ApiModels.StrategyVariant>?) -> Unit) {
@@ -7787,6 +9114,58 @@ fun listStrategicVariants(programId: String, onDone: (List<ApiModels.StrategyVar
     withContext(Dispatchers.Main.immediate) { onDone(out) }
   }
 }
+
+
+
+fun applyStrategicVariant(programId: String, profile: String, file: String, onDone: (Boolean) -> Unit) {
+  launchIO {
+    val payload = JSONObject()
+      .put("program", programId)
+      .put("profile", profile)
+      .put("file", file)
+    val ok = runCatching { api.postJsonData("/api/strategicvar/apply", payload) }.getOrDefault(false)
+    withContext(Dispatchers.Main.immediate) { onDone(ok) }
+  }
+}
+
+  // ----- App update (GitHub) -----
+
+  private fun applyAppLanguageMode(mode: String) {
+    val tag = AppLanguageSupport.languageTagForMode(mode)
+    if (tag.isNullOrBlank()) {
+      AppCompatDelegate.setApplicationLocales(LocaleListCompat.getEmptyLocaleList())
+    } else {
+      AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
+    }
+  }
+
+  fun setAppUpdateChecksEnabled(enabled: Boolean) {
+    root.setAppUpdateCheckEnabled(enabled)
+    _appUpdate.update { st ->
+      st.copy(
+        enabled = enabled,
+        bannerVisible = if (enabled) st.bannerVisible else false,
+        checking = false,
+        errorText = null,
+        needsUnknownSourcesPermission = false,
+      )
+    }
+    if (!enabled) {
+      root.clearCachedAppUpdate()
+      cancelAppUpdateDownload()
+    } else {
+      // Optionally re-check when user enables it.
+      maybeCheckAppUpdate(force = true)
+    }
+  }
+
+  fun cancelAppUpdateDownload() {
+    appUpdateDownloadJob?.cancel()
+    appUpdateDownloadJob = null
+    clearDownloadedUpdateApk()
+    _appUpdate.update { it.copy(downloading = false, downloadPercent = 0, downloadSpeedBytesPerSec = 0, errorText = null) }
+  }
+
 
 data class ZapretPreset(val name: String, val content: String = "", val sha256: String? = null)
 
@@ -7875,767 +9254,6 @@ fun applyZapretPreset(profile: String, name: String, content: String, onDone: (B
     withContext(Dispatchers.Main.immediate) { onDone(ok) }
   }
 }
-
-// --- NFQWS2 per-item editor API (config.txt items + layered lists) --------
-
-data class Nfqws2Item(
-  val index: Int,
-  val name: String?,
-  val displayName: String,
-  val enabled: Boolean,
-  val filters: List<Pair<String, String>>,
-  val lists: List<Nfqws2ListRef>,
-  val strategy: List<String>,
-  val raw: String,
-  val catalog: String,
-  val protocol: String,
-  val ports: String,
-)
-
-data class Nfqws2ListRef(
-  val kind: String,
-  val option: String,
-  val value: String,
-  val name: String,
-  val fileRef: Boolean,
-)
-
-data class Nfqws2StrategyOption(
-  val name: String,
-  val preset: String,
-  val lines: List<String>,
-  val builtin: Boolean,
-)
-
-data class Nfqws2ListSummary(
-  val name: String,
-  val kind: String,
-  val managed: Boolean,
-  val userEntries: Int,
-  val finalEntries: Int,
-)
-
-private fun itemFromJson(obj: JSONObject): Nfqws2Item {
-  val filtersJson = obj.optJSONArray("filters") ?: JSONArray()
-  val listsJson = obj.optJSONArray("lists") ?: JSONArray()
-  return Nfqws2Item(
-    index = obj.optInt("index"),
-    name = obj.optString("name").takeIf(String::isNotBlank),
-    displayName = obj.optString("display_name").ifBlank { obj.optString("name").ifBlank { "item ${obj.optInt("index")}" } },
-    enabled = obj.optBoolean("enabled", true),
-    filters = (0 until filtersJson.length()).mapNotNull { i ->
-      val f = filtersJson.optJSONObject(i) ?: return@mapNotNull null
-      f.optString("option") to f.optString("value")
-    },
-    lists = (0 until listsJson.length()).mapNotNull { i ->
-      val l = listsJson.optJSONObject(i) ?: return@mapNotNull null
-      Nfqws2ListRef(
-        kind = l.optString("kind"),
-        option = l.optString("option"),
-        value = l.optString("value"),
-        name = l.optString("name"),
-        fileRef = l.optBoolean("file_ref", false),
-      )
-    },
-    strategy = (0 until (obj.optJSONArray("strategy") ?: JSONArray()).length()).map { i ->
-      (obj.optJSONArray("strategy") ?: JSONArray()).optString(i)
-    },
-    raw = obj.optString("raw"),
-    catalog = obj.optString("catalog", "tcp"),
-    protocol = obj.optString("protocol", "TCP"),
-    ports = obj.optString("ports"),
-  )
-}
-
-fun listNfqws2Items(profile: String, onDone: (List<Nfqws2Item>?) -> Unit) {
-  launchIO {
-    val encoded = URLEncoder.encode(profile, "UTF-8")
-    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$encoded/items") }.getOrNull()
-    val items = obj?.optJSONArray("items")?.let { arr ->
-      (0 until arr.length()).mapNotNull { i -> arr.optJSONObject(i)?.let(::itemFromJson) }
-    }
-    withContext(Dispatchers.Main.immediate) { onDone(items) }
-  }
-}
-
-private fun postNfqws2ItemAction(profile: String, index: Int, action: String, body: JSONObject? = null, onDone: (Boolean) -> Unit) {
-  launchIO {
-    val encoded = URLEncoder.encode(profile, "UTF-8")
-    val ok = runCatching {
-      api.postJsonData("/api/presets/nfqws2/profile/$encoded/items/$index/$action", body ?: JSONObject())
-    }.getOrDefault(false)
-    withContext(Dispatchers.Main.immediate) { onDone(ok) }
-  }
-}
-
-fun setNfqws2ItemEnabled(profile: String, index: Int, enabled: Boolean, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "enabled", JSONObject().put("enabled", enabled), onDone)
-
-fun setNfqws2ItemStrategy(profile: String, index: Int, lines: List<String>, whole: Boolean = false, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "strategy", JSONObject().put("lines", JSONArray(lines)).put("whole", whole), onDone)
-
-fun setNfqws2ItemMatch(profile: String, index: Int, name: String?, filter: String?, hostlist: String?, ipset: String?, onDone: (Boolean) -> Unit = {}) {
-  val body = JSONObject()
-  name?.let { body.put("name", it) }
-  filter?.let { body.put("filter", it) }
-  hostlist?.let { body.put("hostlist", it) }
-  ipset?.let { body.put("ipset", it) }
-  postNfqws2ItemAction(profile, index, "match", body, onDone)
-}
-
-fun setNfqws2ItemRaw(profile: String, index: Int, raw: String, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "raw", JSONObject().put("raw", raw), onDone)
-
-fun appendNfqws2Item(profile: String, template: List<String>, at: Int? = null, onDone: (Boolean) -> Unit = {}) {
-  val body = JSONObject().put("template", JSONArray(template))
-  at?.let { body.put("at", it) }
-  launchIO {
-    val encoded = URLEncoder.encode(profile, "UTF-8")
-    val ok = runCatching { api.postJsonData("/api/presets/nfqws2/profile/$encoded/items/append", body) }.getOrDefault(false)
-    withContext(Dispatchers.Main.immediate) { onDone(ok) }
-  }
-}
-
-fun deleteNfqws2Item(profile: String, index: Int, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "delete", null, onDone)
-
-fun duplicateNfqws2Item(profile: String, index: Int, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "duplicate", null, onDone)
-
-fun moveNfqws2Item(profile: String, index: Int, delta: Int, onDone: (Boolean) -> Unit = {}) =
-  postNfqws2ItemAction(profile, index, "move", JSONObject().put("delta", delta), onDone)
-
-fun listNfqws2Strategies(onDone: (Map<String, List<Nfqws2StrategyOption>>) -> Unit) {
-  launchIO {
-    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/default/strategies") }.getOrNull()
-    val families = obj?.optJSONObject("families")?.let { fam ->
-      fam.keys().asSequence().associateWith { key ->
-        val arr = fam.optJSONArray(key) ?: JSONArray()
-        (0 until arr.length()).mapNotNull { i ->
-          val o = arr.optJSONObject(i) ?: return@mapNotNull null
-          val lines = (0 until (o.optJSONArray("lines") ?: JSONArray()).length()).map { j -> (o.optJSONArray("lines") ?: JSONArray()).optString(j) }
-          Nfqws2StrategyOption(
-            name = o.optString("name"),
-            preset = o.optString("preset"),
-            lines = lines,
-            builtin = o.optBoolean("builtin", false),
-          )
-        }
-      }
-    } ?: emptyMap()
-    withContext(Dispatchers.Main.immediate) { onDone(families) }
-  }
-}
-
-fun listNfqws2Lists(profile: String, onDone: (List<Nfqws2ListSummary>?) -> Unit) {
-  launchIO {
-    val encoded = URLEncoder.encode(profile, "UTF-8")
-    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$encoded/lists") }.getOrNull()
-    val lists = obj?.optJSONArray("lists")?.let { arr ->
-      (0 until arr.length()).mapNotNull { i ->
-        val o = arr.optJSONObject(i) ?: return@mapNotNull null
-        Nfqws2ListSummary(
-          name = o.optString("name"),
-          kind = o.optString("kind"),
-          managed = o.optBoolean("managed", false),
-          userEntries = o.optInt("user_entries"),
-          finalEntries = o.optInt("final_entries"),
-        )
-      }
-    }
-    withContext(Dispatchers.Main.immediate) { onDone(lists) }
-  }
-}
-
-fun readNfqws2List(profile: String, name: String, onDone: (Triple<List<String>, List<String>, List<String>>?) -> Unit) {
-  launchIO {
-    val p = URLEncoder.encode(profile, "UTF-8")
-    val n = URLEncoder.encode(name, "UTF-8")
-    val obj = runCatching { api.getJsonData("/api/presets/nfqws2/profile/$p/lists/$n") }.getOrNull()
-    val result = obj?.takeIf { it.optBoolean("ok", false) }?.let { o ->
-      Triple(
-        o.optJSONArray("base").orEmptyStrings(),
-        o.optJSONArray("user").orEmptyStrings(),
-        o.optJSONArray("final").orEmptyStrings(),
-      )
-    }
-    withContext(Dispatchers.Main.immediate) { onDone(result) }
-  }
-}
-
-private fun JSONArray?.orEmptyStrings(): List<String> =
-  this?.let { (0 until it.length()).map { i -> it.optString(i) } } ?: emptyList()
-
-fun saveNfqws2List(profile: String, name: String, entries: List<String>, kind: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
-  launchIO {
-    val p = URLEncoder.encode(profile, "UTF-8")
-    val n = URLEncoder.encode(name, "UTF-8")
-    val err = mutableListOf<String?>()
-    val ok = runCatching {
-      api.putJsonData("/api/presets/nfqws2/profile/$p/lists/$n", JSONObject().put("entries", JSONArray(entries)).put("kind", kind))
-    }.onFailure { e ->
-      android.util.Log.e("ZDTD-Lists", "saveNfqws2List $name failed: ${e.message}")
-      err.add(e.message)
-    }.getOrDefault(false)
-    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
-  }
-}
-
-fun createNfqws2List(profile: String, name: String, kind: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
-  launchIO {
-    val p = URLEncoder.encode(profile, "UTF-8")
-    val err = mutableListOf<String?>()
-    val ok = runCatching {
-      api.postJsonData("/api/presets/nfqws2/profile/$p/lists", JSONObject().put("name", name).put("kind", kind))
-    }.onFailure { e ->
-      android.util.Log.e("ZDTD-Lists", "createNfqws2List $name failed: ${e.message}")
-      err.add(e.message)
-    }.getOrDefault(false)
-    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
-  }
-}
-
-fun deleteNfqws2List(profile: String, name: String, onDone: (Boolean, String?) -> Unit = { _, _ -> }) {
-  launchIO {
-    val p = URLEncoder.encode(profile, "UTF-8")
-    val n = URLEncoder.encode(name, "UTF-8")
-    val err = mutableListOf<String?>()
-    val ok = runCatching { api.postJsonData("/api/presets/nfqws2/profile/$p/lists/$n/delete", JSONObject()) }.onFailure { e ->
-      android.util.Log.e("ZDTD-Lists", "deleteNfqws2List $name failed: ${e.message}")
-      err.add(e.message)
-    }.getOrDefault(false)
-    withContext(Dispatchers.Main.immediate) { onDone(ok, err.firstOrNull()) }
-  }
-}
-
-// ---- NFQWS2 per-item cutover (legacy global-selection -> per-item lists) ----
-
-data class Nfqws2CutoverStatus(
-  val state: String,
-  val version: Int,
-  val pendingProfiles: List<String>,
-)
-
-fun getNfqws2CutoverStatus(onDone: (Nfqws2CutoverStatus?) -> Unit) {
-  launchIO {
-    val obj = runCatching { api.getJsonData("/api/cutover/nfqws2-items") }.getOrNull()
-    val status = obj?.let { o ->
-      Nfqws2CutoverStatus(
-        state = o.optString("state", "not_needed"),
-        version = o.optInt("version", 0),
-        pendingProfiles = o.optJSONArray("pending_profiles")?.let { arr ->
-          (0 until arr.length()).mapNotNull { i -> arr.optString(i).takeIf(String::isNotBlank) }
-        } ?: emptyList(),
-      )
-    }
-    withContext(Dispatchers.Main.immediate) { onDone(status) }
-  }
-}
-
-fun runNfqws2ItemsCutover(onDone: (Boolean, String?) -> Unit) {
-  launchIO {
-    val result = runCatching { api.postJsonResult("/api/cutover/nfqws2-items/run", JSONObject()) }
-    val ok = result.isSuccess
-    val backupDir = result.getOrNull()?.optString("backup_dir")?.takeIf(String::isNotBlank)
-    if (!ok) {
-      val detail = result.exceptionOrNull()?.message?.trim().orEmpty()
-      log("ERR", if (detail.isBlank()) "cutover failed" else "cutover failed — $detail")
-    } else {
-      log("OK", "nfqws2 per-item cutover complete")
-    }
-    withContext(Dispatchers.Main.immediate) { onDone(ok, backupDir) }
-  }
-}
-
-fun applyStrategicVariant(programId: String, profile: String, file: String, hostlists: List<String> = emptyList(), excludeHostlists: List<String> = emptyList(), ipsets: List<String> = emptyList(), excludeIpsets: List<String> = emptyList(), onDone: (Boolean) -> Unit = {}) {
-  launchIO {
-    val payload = JSONObject()
-      .put("program", programId)
-      .put("profile", profile)
-      .put("file", file)
-    payload.put("hostlists", JSONArray(hostlists))
-    payload.put("exclude_hostlists", JSONArray(excludeHostlists))
-    payload.put("ipsets", JSONArray(ipsets))
-    payload.put("exclude_ipsets", JSONArray(excludeIpsets))
-    Log.d("ZDT-hostlist", "applyStrategicVariant: $payload")
-    val ok = runCatching { api.postJsonData("/api/strategicvar/apply", payload) }.getOrDefault(false)
-    Log.d("ZDT-hostlist", "applyStrategicVariant ok=$ok")
-    withContext(Dispatchers.Main.immediate) { onDone(ok) }
-  }
-}
-
-  /**
-   * Blocks until the daemon's runtime-apply queue finishes the work the app
-   * just queued (or times out). The browser check must not race the engine
-   * restart: "queued"/"running" mean the old rules are still live.
-   */
-  suspend fun awaitRuntimeApplySettled(timeoutMs: Long = 15_000): Boolean {
-    val deadline = System.currentTimeMillis() + timeoutMs
-    while (System.currentTimeMillis() < deadline) {
-      val state = runCatching { withContext(Dispatchers.IO) { api.getRuntimeApplyStatus().state } }
-        .getOrDefault("idle")
-      when (state) {
-        "idle", "success", "failed", "deferred_until_start", "no_active_runtime" -> return true
-        // Still queued/running: poll again.
-      }
-      delay(400)
-    }
-    return false
-  }
-
-fun applyProfileHostlists(programId: String, profile: String, hostlists: List<String>, excludeHostlists: List<String> = emptyList(), ipsets: List<String> = emptyList(), excludeIpsets: List<String> = emptyList(), onDone: (Boolean) -> Unit = {}) {
-  launchIO {
-    val payload = JSONObject()
-      .put("program", programId)
-      .put("profile", profile)
-    payload.put("hostlists", JSONArray(hostlists))
-    payload.put("exclude_hostlists", JSONArray(excludeHostlists))
-    payload.put("ipsets", JSONArray(ipsets))
-    payload.put("exclude_ipsets", JSONArray(excludeIpsets))
-    Log.d("ZDT-hostlist", "applyProfileHostlists: $payload")
-    val ok = runCatching { api.postJsonData("/api/strategicvar/hostlists", payload) }.getOrDefault(false)
-    Log.d("ZDT-hostlist", "applyProfileHostlists ok=$ok")
-    withContext(Dispatchers.Main.immediate) { onDone(ok) }
-  }
-}
-
-  // ----- App update (GitHub) -----
-
-  private fun applyAppLanguageMode(mode: String) {
-    val tag = AppLanguageSupport.languageTagForMode(mode)
-    if (tag.isNullOrBlank()) {
-      AppCompatDelegate.setApplicationLocales(LocaleListCompat.getEmptyLocaleList())
-    } else {
-      AppCompatDelegate.setApplicationLocales(LocaleListCompat.forLanguageTags(tag))
-    }
-  }
-
-  fun setAppUpdateChecksEnabled(enabled: Boolean) {
-    root.setAppUpdateCheckEnabled(enabled)
-    _appUpdate.update { st ->
-      st.copy(
-        enabled = enabled,
-        bannerVisible = if (enabled) st.bannerVisible else false,
-        checking = false,
-        errorText = null,
-        needsUnknownSourcesPermission = false,
-      )
-    }
-    if (!enabled) {
-      root.clearCachedAppUpdate()
-      cancelAppUpdateDownload()
-    } else {
-      // Optionally re-check when user enables it.
-      maybeCheckAppUpdate(force = true)
-    }
-  }
-
-  fun setDaemonStatusNotificationsEnabled(enabled: Boolean) {
-    if (!enabled) {
-      pendingEnableDaemonNotification = false
-      root.setDaemonStatusNotificationEnabled(false)
-      _appUpdate.update { it.copy(daemonStatusNotificationEnabled = false) }
-      DaemonStatusNotifier.cancel(ctx)
-      return
-    }
-
-    // Enabling: request runtime permission on Android 13+.
-    if (!hasPostNotificationsPermission()) {
-      pendingEnableDaemonNotification = true
-      _notificationEvents.tryEmit(Unit)
-      toast(str(R.string.mv_auto_074))
-      return
-    }
-
-    pendingEnableDaemonNotification = false
-    root.setDaemonStatusNotificationEnabled(true)
-    _appUpdate.update { it.copy(daemonStatusNotificationEnabled = true) }
-  }
-
-  fun setAppLanguageMode(mode: String) {
-    root.setAppLanguageMode(mode)
-    applyAppLanguageMode(root.getAppLanguageMode())
-    _appUpdate.update { it.copy(languageMode = root.getAppLanguageMode()) }
-  }
-
-
-  fun setThemeMode(mode: String) {
-    root.setThemeMode(mode)
-    _themeMode.value = com.android.zdtd.service.ui.theme.ZdtdThemeMode.fromStorage(root.getThemeMode())
-    _appUpdate.update { it.copy(themeMode = root.getThemeMode()) }
-  }
-
-  private suspend fun fetchHotspotSingBoxProfiles(): List<ApiModels.SingBoxProfileChoice> {
-    return runCatching { api.getSingBoxProfiles() }
-      .getOrElse {
-        log("ERR", "hotspot sing-box profiles load failed: ${it.message ?: it}")
-        emptyList()
-      }
-  }
-
-  private suspend fun fetchHotspotWireproxyProfiles(): List<ApiModels.SingBoxProfileChoice> {
-    return runCatching { api.getWireProxyProfiles() }
-      .getOrElse {
-        log("ERR", "hotspot wireproxy profiles load failed: ${it.message ?: it}")
-        emptyList()
-      }
-  }
-
-  private suspend fun fetchEnergySaverState(): ApiModels.EnergySaverState {
-    return runCatching { api.getEnergySaver() }
-      .getOrElse {
-        log("ERR", "energy saver load failed: ${it.message ?: it}")
-        ApiModels.EnergySaverState()
-      }
-  }
-
-  private suspend fun refreshDaemonSettingsNow() {
-    val settings = runCatching { api.getDaemonSettings() }
-      .getOrDefault(com.android.zdtd.service.api.ApiModels.DaemonSettings())
-    val singboxProfiles = fetchHotspotSingBoxProfiles()
-    val wireproxyProfiles = fetchHotspotWireproxyProfiles()
-    val programs = runCatching { api.getPrograms() }.getOrDefault(emptyList())
-    val energySaver = fetchEnergySaverState()
-    val proxyIds = setOf("operaproxy", "singbox", "sing-box", "wireproxy")
-    val vpnIds = setOf("openvpn", "amneziawg", "mihomo", "mieru")
-    val proxyPrograms = programs.filter { it.id in proxyIds || (it.id == "sing-box") }
-    val vpnPrograms = programs.filter { it.id in vpnIds }
-    _appUpdate.update {
-      it.copy(
-        protectorMode = settings.protectorMode,
-        energySaver = energySaver,
-        hotspotT2sEnabled = settings.hotspotT2sEnabled,
-        hotspotMode = settings.hotspotMode,
-        hotspotProgram = settings.hotspotProgram,
-        hotspotProfile = settings.hotspotProfile,
-        hotspotT2sTarget = settings.hotspotT2sTarget,
-        hotspotT2sSingboxProfile = settings.hotspotT2sSingboxProfile,
-        hotspotT2sWireproxyProfile = settings.hotspotT2sWireproxyProfile,
-        hotspotT2sCaptureAll = settings.hotspotT2sCaptureAll,
-        captivePortalEnabled = settings.captivePortalEnabled,
-        selinuxPermissiveEnabled = settings.selinuxPermissiveEnabled,
-        ipForwardEnabled = settings.ipForwardEnabled,
-        tproxyEnabled = settings.tproxyEnabled,
-        hotspotSingboxProfiles = singboxProfiles,
-        hotspotWireproxyProfiles = wireproxyProfiles,
-        hotspotProxyPrograms = proxyPrograms,
-        hotspotVpnPrograms = vpnPrograms,
-      )
-    }
-  }
-
-  fun refreshSettings(onDone: () -> Unit = {}) {
-    settingsRefreshJob?.cancel()
-    settingsRefreshJob = launchIO {
-      coroutineScope {
-          val daemonSettingsDeferred = async {
-            runCatching { api.getDaemonSettings() }
-              .onFailure { log("ERR", "settings refresh failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val singboxProfilesDeferred = async {
-            runCatching { api.getSingBoxProfiles() }
-              .onFailure { log("ERR", "hotspot sing-box profiles load failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val wireproxyProfilesDeferred = async {
-            runCatching { api.getWireProxyProfiles() }
-              .onFailure { log("ERR", "hotspot wireproxy profiles load failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val programsDeferred = async {
-            runCatching { api.getPrograms() }
-              .onFailure { log("ERR", "settings programs load failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val energySaverDeferred = async {
-            runCatching { api.getEnergySaver() }
-              .onFailure { log("ERR", "energy saver load failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val proxyInfoDeferred = async {
-            runCatching {
-              val base = api.getProxyInfo()
-              val apps = base.appsContent.ifBlank { api.getProxyInfoApps() }
-              base.copy(appsContent = apps)
-            }.onFailure { log("ERR", "proxyInfo refresh failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val hidingStatusDeferred = async {
-            runCatching { api.getHidingStatus() }
-              .onFailure { log("ERR", "hiding status refresh failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-          val blockedQuicDeferred = async {
-            runCatching {
-              val base = api.getBlockedQuic()
-              val apps = base.appsContent.ifBlank { api.getBlockedQuicApps() }
-              base.copy(appsContent = apps)
-            }.onFailure { log("ERR", "blockedQuic refresh failed: ${it.message ?: it}") }
-              .getOrNull()
-          }
-
-          val settings = daemonSettingsDeferred.await()
-          val singboxProfiles = singboxProfilesDeferred.await()
-          val wireproxyProfiles = wireproxyProfilesDeferred.await()
-          val programs = programsDeferred.await()
-          val energySaver = energySaverDeferred.await()
-          val proxyInfo = proxyInfoDeferred.await()
-          val hidingStatus = hidingStatusDeferred.await()
-          val blockedQuic = blockedQuicDeferred.await()
-
-          _appUpdate.update { current ->
-            var next = current
-            if (settings != null) {
-              next = next.copy(
-                protectorMode = settings.protectorMode,
-                hotspotT2sEnabled = settings.hotspotT2sEnabled,
-                hotspotMode = settings.hotspotMode,
-                hotspotProgram = settings.hotspotProgram,
-                hotspotProfile = settings.hotspotProfile,
-                hotspotT2sTarget = settings.hotspotT2sTarget,
-                hotspotT2sSingboxProfile = settings.hotspotT2sSingboxProfile,
-                hotspotT2sWireproxyProfile = settings.hotspotT2sWireproxyProfile,
-                hotspotT2sCaptureAll = settings.hotspotT2sCaptureAll,
-                captivePortalEnabled = settings.captivePortalEnabled,
-                selinuxPermissiveEnabled = settings.selinuxPermissiveEnabled,
-                ipForwardEnabled = settings.ipForwardEnabled,
-                tproxyEnabled = settings.tproxyEnabled,
-              )
-            }
-            if (energySaver != null) next = next.copy(energySaver = energySaver)
-            if (singboxProfiles != null) next = next.copy(hotspotSingboxProfiles = singboxProfiles)
-            if (wireproxyProfiles != null) next = next.copy(hotspotWireproxyProfiles = wireproxyProfiles)
-            if (programs != null) {
-              val proxyIds = setOf("operaproxy", "singbox", "sing-box", "wireproxy")
-              val vpnIds = setOf("openvpn", "amneziawg", "mihomo", "mieru")
-              next = next.copy(
-                hotspotProxyPrograms = programs.filter { it.id in proxyIds },
-                hotspotVpnPrograms = programs.filter { it.id in vpnIds },
-              )
-            }
-            if (proxyInfo != null) {
-              next = next.copy(
-                proxyInfoEnabled = proxyInfo.enabled,
-                proxyInfoAppsContent = proxyInfo.appsContent,
-              )
-            }
-            if (hidingStatus != null) next = next.copy(hidingStatus = hidingStatus)
-            if (blockedQuic != null) {
-              next = next.copy(
-                blockedQuicEnabled = blockedQuic.enabled,
-                blockedQuicAppsContent = blockedQuic.appsContent,
-              )
-            }
-            next
-          }
-          if (proxyInfo != null) {
-            syncLsposedHidePreferences(proxyInfo.enabled, proxyInfo.appsContent)
-          }
-      }
-      withContext(Dispatchers.Main.immediate) { onDone() }
-    }
-  }
-
-  fun refreshDaemonSettings() {
-    launchIO {
-      refreshDaemonSettingsNow()
-    }
-  }
-
-  fun refreshEnergySaver() {
-    launchIO {
-      _appUpdate.update { it.copy(energySaverBusy = true) }
-      val state = fetchEnergySaverState()
-      _appUpdate.update { it.copy(energySaver = state, energySaverBusy = false) }
-    }
-  }
-
-  fun saveEnergySaver(config: ApiModels.EnergySaverConfig) {
-    _appUpdate.update { it.copy(energySaverBusy = true, energySaver = it.energySaver.copy(settings = config)) }
-    launchIO {
-      var success = true
-      val state = runCatching {
-        val saved = api.saveEnergySaver(config)
-        runCatching { api.applyEnergySaver() }
-        saved
-      }.getOrElse {
-        success = false
-        log("ERR", "energy saver save failed: ${it.message ?: it}")
-        withContext(Dispatchers.Main.immediate) {
-          toast(str(R.string.settings_energy_saver_save_failed))
-        }
-        fetchEnergySaverState()
-      }
-      _appUpdate.update { it.copy(energySaver = state, energySaverBusy = false) }
-      if (success) {
-        withContext(Dispatchers.Main.immediate) {
-          toast(str(R.string.settings_energy_saver_saved))
-        }
-      }
-    }
-  }
-
-  fun setAdvancedDaemonSetting(key: String, enabled: Boolean) {
-    val safeKey = key.trim()
-    _appUpdate.update { current ->
-      when (safeKey) {
-        "selinux_permissive_enabled" -> current.copy(selinuxPermissiveEnabled = enabled)
-        "ip_forward_enabled" -> current.copy(ipForwardEnabled = enabled)
-        "tproxy_enabled" -> current.copy(tproxyEnabled = enabled)
-        else -> current
-      }
-    }
-
-    launchIO {
-      val applied = runCatching {
-        when (safeKey) {
-          "selinux_permissive_enabled" -> api.setAdvancedSettings(selinuxPermissiveEnabled = enabled)
-          "ip_forward_enabled" -> api.setAdvancedSettings(ipForwardEnabled = enabled)
-          "tproxy_enabled" -> api.setAdvancedSettings(tproxyEnabled = enabled)
-          else -> api.getDaemonSettings()
-        }
-      }.getOrElse {
-        log("ERR", "advanced setting failed: ${it.message ?: it}")
-        withContext(Dispatchers.Main.immediate) {
-          toast(str(R.string.settings_advanced_save_failed))
-        }
-        refreshDaemonSettings()
-        return@launchIO
-      }
-      _appUpdate.update { current ->
-        current.copy(
-          protectorMode = applied.protectorMode,
-          hotspotT2sEnabled = applied.hotspotT2sEnabled,
-          hotspotMode = applied.hotspotMode,
-          hotspotProgram = applied.hotspotProgram,
-          hotspotProfile = applied.hotspotProfile,
-          hotspotT2sTarget = applied.hotspotT2sTarget,
-          hotspotT2sSingboxProfile = applied.hotspotT2sSingboxProfile,
-          hotspotT2sWireproxyProfile = applied.hotspotT2sWireproxyProfile,
-          hotspotT2sCaptureAll = applied.hotspotT2sCaptureAll,
-          selinuxPermissiveEnabled = applied.selinuxPermissiveEnabled,
-          ipForwardEnabled = applied.ipForwardEnabled,
-          tproxyEnabled = applied.tproxyEnabled,
-        )
-      }
-      withContext(Dispatchers.Main.immediate) {
-        toast(str(R.string.settings_advanced_saved))
-      }
-    }
-  }
-
-  @Suppress("DEPRECATION")
-  private fun syncLsposedHidePreferences(enabled: Boolean, content: String) {
-    if (RemoteControlCenter.target.value != null) return
-    val packages = content
-      .lineSequence()
-      .map { it.substringBefore('#').trim() }
-      .filter { it.isNotEmpty() && it != BuildConfig.APPLICATION_ID }
-      .distinct()
-      .toList()
-    val app = getApplication<Application>()
-    val pm = app.packageManager
-    val uids = packages.mapNotNull { pkg ->
-      runCatching {
-        if (Build.VERSION.SDK_INT >= 33) {
-          pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0)).uid
-        } else {
-          pm.getApplicationInfo(pkg, 0).uid
-        }
-      }.getOrNull()
-    }.map { it.toString() }.toSet()
-
-    val prefs = runCatching {
-      app.getSharedPreferences(LSPOSED_HIDE_PREFS_NAME, Context.MODE_WORLD_READABLE)
-    }.getOrElse { err ->
-      log("WARN", "LSPosed hide prefs world-readable open failed: ${err.message ?: err}")
-      app.getSharedPreferences(LSPOSED_HIDE_PREFS_NAME, Context.MODE_PRIVATE)
-    }
-    prefs.edit()
-      .putBoolean(LSPOSED_HIDE_PREF_ENABLED, enabled)
-      .putStringSet(LSPOSED_HIDE_PREF_PACKAGES, packages.toSet())
-      .putStringSet(LSPOSED_HIDE_PREF_UIDS, uids)
-      .putLong(LSPOSED_HIDE_PREF_UPDATED_AT, System.currentTimeMillis())
-      .apply()
-    log("OK", "LSPosed hide prefs synced: enabled=$enabled packages=${packages.size} uids=${uids.size}")
-  }
-
-  private suspend fun fetchProxyInfoState(): ApiModels.ProxyInfoState {
-    val base = runCatching { api.getProxyInfo() }.getOrDefault(ApiModels.ProxyInfoState())
-    val apps = base.appsContent.ifBlank {
-      runCatching { api.getProxyInfoApps() }.getOrDefault("")
-    }
-    return base.copy(appsContent = apps)
-  }
-
-  private suspend fun fetchHidingStatus(): ApiModels.HidingStatus {
-    return runCatching { api.getHidingStatus() }.getOrDefault(ApiModels.HidingStatus())
-  }
-
-  private suspend fun fetchBlockedQuicState(): ApiModels.ProxyInfoState {
-    val base = runCatching { api.getBlockedQuic() }.getOrDefault(ApiModels.ProxyInfoState())
-    val apps = base.appsContent.ifBlank {
-      runCatching { api.getBlockedQuicApps() }.getOrDefault("")
-    }
-    return base.copy(appsContent = apps)
-  }
-
-  fun refreshProxyInfo() {
-    launchIO {
-      _appUpdate.update { it.copy(proxyInfoBusy = true) }
-      val state = runCatching { fetchProxyInfoState() }.getOrElse {
-        log("ERR", "proxyInfo refresh failed: ${it.message ?: it}")
-        ApiModels.ProxyInfoState(
-          enabled = _appUpdate.value.proxyInfoEnabled,
-          appsContent = _appUpdate.value.proxyInfoAppsContent,
-          active = false,
-        )
-      }
-      val hiding = fetchHidingStatus()
-      _appUpdate.update {
-        it.copy(
-          proxyInfoEnabled = state.enabled,
-          proxyInfoAppsContent = state.appsContent,
-          proxyInfoBusy = false,
-          hidingStatus = hiding,
-        )
-      }
-      syncLsposedHidePreferences(state.enabled, state.appsContent)
-    }
-  }
-
-
-  fun refreshBlockedQuic() {
-    launchIO {
-      _appUpdate.update { it.copy(blockedQuicBusy = true) }
-      val state = runCatching { fetchBlockedQuicState() }.getOrElse {
-        log("ERR", "blockedQuic refresh failed: ${it.message ?: it}")
-        ApiModels.ProxyInfoState(
-          enabled = _appUpdate.value.blockedQuicEnabled,
-          appsContent = _appUpdate.value.blockedQuicAppsContent,
-          active = false,
-        )
-      }
-      _appUpdate.update {
-        it.copy(
-          blockedQuicEnabled = state.enabled,
-          blockedQuicAppsContent = state.appsContent,
-          blockedQuicBusy = false,
-        )
-      }
-    }
-  }
-
-  fun loadAppAssignments(onDone: (ApiModels.AppAssignmentsState?) -> Unit) {
-    launchIO {
-      val data = runCatching { api.getAppAssignments() }.getOrElse {
-        log("ERR", "app assignments load failed: ${it.message ?: it}")
-        null
-      }
-      withContext(Dispatchers.Main.immediate) { onDone(data) }
-    }
-  }
 
   fun setProxyInfoEnabled(enabled: Boolean) {
     val previous = _appUpdate.value.proxyInfoEnabled
@@ -9316,11 +9934,430 @@ fun applyProfileHostlists(programId: String, profile: String, hostlists: List<St
     }
   }
 
-  fun cancelAppUpdateDownload() {
-    appUpdateDownloadJob?.cancel()
-    appUpdateDownloadJob = null
-    clearDownloadedUpdateApk()
-    _appUpdate.update { it.copy(downloading = false, downloadPercent = 0, downloadSpeedBytesPerSec = 0, errorText = null) }
+  fun setDaemonStatusNotificationsEnabled(enabled: Boolean) {
+    if (!enabled) {
+      pendingEnableDaemonNotification = false
+      root.setDaemonStatusNotificationEnabled(false)
+      _appUpdate.update { it.copy(daemonStatusNotificationEnabled = false) }
+      DaemonStatusNotifier.cancel(ctx)
+      return
+    }
+
+    // Enabling: request runtime permission on Android 13+.
+    if (!hasPostNotificationsPermission()) {
+      pendingEnableDaemonNotification = true
+      _notificationEvents.tryEmit(NotificationEvent.RequestPostNotificationsPermission)
+      toast(str(R.string.mv_auto_074))
+      return
+    }
+
+    pendingEnableDaemonNotification = false
+    root.setDaemonStatusNotificationEnabled(true)
+    _appUpdate.update { it.copy(daemonStatusNotificationEnabled = true) }
+  }
+
+  fun setAppLanguageMode(mode: String) {
+    root.setAppLanguageMode(mode)
+    applyAppLanguageMode(root.getAppLanguageMode())
+    _appUpdate.update { it.copy(languageMode = root.getAppLanguageMode()) }
+  }
+
+  fun setThemeMode(mode: String) {
+    root.setThemeMode(mode)
+    _themeMode.value = com.android.zdtd.service.ui.theme.ZdtdThemeMode.fromStorage(root.getThemeMode())
+    _appUpdate.update { it.copy(themeMode = root.getThemeMode()) }
+  }
+
+  private suspend fun fetchHotspotSingBoxProfiles(): List<ApiModels.SingBoxProfileChoice> {
+    return runCatching { api.getSingBoxProfiles() }
+      .getOrElse {
+        log("ERR", "hotspot sing-box profiles load failed: ${it.message ?: it}")
+        emptyList()
+      }
+  }
+
+  private suspend fun fetchHotspotSingBoxLxProfiles(): List<ApiModels.SingBoxProfileChoice> {
+    return runCatching { api.getSingBoxLxProfiles() }
+      .getOrElse {
+        log("ERR", "hotspot sing-box-lx profiles load failed: ${it.message ?: it}")
+        emptyList()
+      }
+  }
+
+  private suspend fun fetchHotspotWireproxyProfiles(): List<ApiModels.SingBoxProfileChoice> {
+    return runCatching { api.getWireProxyProfiles() }
+      .getOrElse {
+        log("ERR", "hotspot wireproxy profiles load failed: ${it.message ?: it}")
+        emptyList()
+      }
+  }
+
+  private suspend fun fetchEnergySaverState(): ApiModels.EnergySaverState {
+    return runCatching { api.getEnergySaver() }
+      .getOrElse {
+        log("ERR", "energy saver load failed: ${it.message ?: it}")
+        ApiModels.EnergySaverState()
+      }
+  }
+
+  private suspend fun refreshDaemonSettingsNow() {
+    val settings = runCatching { api.getDaemonSettings() }
+      .getOrDefault(com.android.zdtd.service.api.ApiModels.DaemonSettings())
+    val singboxProfiles = fetchHotspotSingBoxProfiles()
+    val singboxLxProfiles = fetchHotspotSingBoxLxProfiles()
+    val wireproxyProfiles = fetchHotspotWireproxyProfiles()
+    val programs = runCatching { api.getPrograms() }.getOrDefault(emptyList())
+    val energySaver = fetchEnergySaverState()
+    val proxyIds = setOf("operaproxy", "singbox", "sing-box", "singbox-lx", "sing-box-lx", "wireproxy")
+    val vpnIds = setOf("openvpn", "amneziawg", "mihomo", "mieru")
+    val proxyPrograms = programs.filter { it.id in proxyIds || (it.id == "sing-box") }
+    val vpnPrograms = programs.filter { it.id in vpnIds }
+    _appUpdate.update {
+      it.copy(
+        protectorMode = settings.protectorMode,
+        energySaver = energySaver,
+        hotspotT2sEnabled = settings.hotspotT2sEnabled,
+        hotspotMode = settings.hotspotMode,
+        hotspotProgram = settings.hotspotProgram,
+        hotspotProfile = settings.hotspotProfile,
+        hotspotT2sTarget = settings.hotspotT2sTarget,
+        hotspotT2sSingboxProfile = settings.hotspotT2sSingboxProfile,
+        hotspotT2sSingboxLxProfile = settings.hotspotT2sSingboxLxProfile,
+        hotspotT2sWireproxyProfile = settings.hotspotT2sWireproxyProfile,
+        hotspotT2sCaptureAll = settings.hotspotT2sCaptureAll,
+        captivePortalEnabled = settings.captivePortalEnabled,
+        selinuxPermissiveEnabled = settings.selinuxPermissiveEnabled,
+        ipForwardEnabled = settings.ipForwardEnabled,
+        tproxyEnabled = settings.tproxyEnabled,
+        hotspotSingboxProfiles = singboxProfiles,
+        hotspotSingboxLxProfiles = singboxLxProfiles,
+        hotspotWireproxyProfiles = wireproxyProfiles,
+        hotspotProxyPrograms = proxyPrograms,
+        hotspotVpnPrograms = vpnPrograms,
+      )
+    }
+  }
+
+  fun refreshSettings(onDone: () -> Unit) {
+    settingsRefreshJob?.cancel()
+    settingsRefreshJob = launchIO {
+      coroutineScope {
+          val daemonSettingsDeferred = async {
+            runCatching { api.getDaemonSettings() }
+              .onFailure { log("ERR", "settings refresh failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val singboxProfilesDeferred = async {
+            runCatching { api.getSingBoxProfiles() }
+              .onFailure { log("ERR", "hotspot sing-box profiles load failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val singboxLxProfilesDeferred = async {
+            runCatching { api.getSingBoxLxProfiles() }
+              .onFailure { log("ERR", "hotspot sing-box-lx profiles load failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val wireproxyProfilesDeferred = async {
+            runCatching { api.getWireProxyProfiles() }
+              .onFailure { log("ERR", "hotspot wireproxy profiles load failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val programsDeferred = async {
+            runCatching { api.getPrograms() }
+              .onFailure { log("ERR", "settings programs load failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val energySaverDeferred = async {
+            runCatching { api.getEnergySaver() }
+              .onFailure { log("ERR", "energy saver load failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val proxyInfoDeferred = async {
+            runCatching {
+              val base = api.getProxyInfo()
+              val apps = base.appsContent.ifBlank { api.getProxyInfoApps() }
+              base.copy(appsContent = apps)
+            }.onFailure { log("ERR", "proxyInfo refresh failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val hidingStatusDeferred = async {
+            runCatching { api.getHidingStatus() }
+              .onFailure { log("ERR", "hiding status refresh failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+          val blockedQuicDeferred = async {
+            runCatching {
+              val base = api.getBlockedQuic()
+              val apps = base.appsContent.ifBlank { api.getBlockedQuicApps() }
+              base.copy(appsContent = apps)
+            }.onFailure { log("ERR", "blockedQuic refresh failed: ${it.message ?: it}") }
+              .getOrNull()
+          }
+
+          val settings = daemonSettingsDeferred.await()
+          val singboxProfiles = singboxProfilesDeferred.await()
+          val singboxLxProfiles = singboxLxProfilesDeferred.await()
+          val wireproxyProfiles = wireproxyProfilesDeferred.await()
+          val programs = programsDeferred.await()
+          val energySaver = energySaverDeferred.await()
+          val proxyInfo = proxyInfoDeferred.await()
+          val hidingStatus = hidingStatusDeferred.await()
+          val blockedQuic = blockedQuicDeferred.await()
+
+          _appUpdate.update { current ->
+            var next = current
+            if (settings != null) {
+              next = next.copy(
+                protectorMode = settings.protectorMode,
+                hotspotT2sEnabled = settings.hotspotT2sEnabled,
+                hotspotMode = settings.hotspotMode,
+                hotspotProgram = settings.hotspotProgram,
+                hotspotProfile = settings.hotspotProfile,
+                hotspotT2sTarget = settings.hotspotT2sTarget,
+                hotspotT2sSingboxProfile = settings.hotspotT2sSingboxProfile,
+                hotspotT2sSingboxLxProfile = settings.hotspotT2sSingboxLxProfile,
+                hotspotT2sWireproxyProfile = settings.hotspotT2sWireproxyProfile,
+                hotspotT2sCaptureAll = settings.hotspotT2sCaptureAll,
+                captivePortalEnabled = settings.captivePortalEnabled,
+                selinuxPermissiveEnabled = settings.selinuxPermissiveEnabled,
+                ipForwardEnabled = settings.ipForwardEnabled,
+                tproxyEnabled = settings.tproxyEnabled,
+              )
+            }
+            if (energySaver != null) next = next.copy(energySaver = energySaver)
+            if (singboxProfiles != null) next = next.copy(hotspotSingboxProfiles = singboxProfiles)
+            if (singboxLxProfiles != null) next = next.copy(hotspotSingboxLxProfiles = singboxLxProfiles)
+            if (wireproxyProfiles != null) next = next.copy(hotspotWireproxyProfiles = wireproxyProfiles)
+            if (programs != null) {
+              val proxyIds = setOf("operaproxy", "singbox", "sing-box", "singbox-lx", "sing-box-lx", "wireproxy")
+              val vpnIds = setOf("openvpn", "amneziawg", "mihomo", "mieru")
+              next = next.copy(
+                hotspotProxyPrograms = programs.filter { it.id in proxyIds },
+                hotspotVpnPrograms = programs.filter { it.id in vpnIds },
+              )
+            }
+            if (proxyInfo != null) {
+              next = next.copy(
+                proxyInfoEnabled = proxyInfo.enabled,
+                proxyInfoAppsContent = proxyInfo.appsContent,
+              )
+            }
+            if (hidingStatus != null) next = next.copy(hidingStatus = hidingStatus)
+            if (blockedQuic != null) {
+              next = next.copy(
+                blockedQuicEnabled = blockedQuic.enabled,
+                blockedQuicAppsContent = blockedQuic.appsContent,
+              )
+            }
+            next
+          }
+          if (proxyInfo != null) {
+            syncLsposedHidePreferences(proxyInfo.enabled, proxyInfo.appsContent)
+          }
+      }
+      withContext(Dispatchers.Main.immediate) { onDone() }
+    }
+  }
+
+  fun refreshDaemonSettings() {
+    launchIO {
+      refreshDaemonSettingsNow()
+    }
+  }
+
+  fun refreshEnergySaver() {
+    launchIO {
+      _appUpdate.update { it.copy(energySaverBusy = true) }
+      val state = fetchEnergySaverState()
+      _appUpdate.update { it.copy(energySaver = state, energySaverBusy = false) }
+    }
+  }
+
+  fun saveEnergySaver(config: ApiModels.EnergySaverConfig) {
+    _appUpdate.update { it.copy(energySaverBusy = true, energySaver = it.energySaver.copy(settings = config)) }
+    launchIO {
+      var success = true
+      val state = runCatching {
+        val saved = api.saveEnergySaver(config)
+        runCatching { api.applyEnergySaver() }
+        saved
+      }.getOrElse {
+        success = false
+        log("ERR", "energy saver save failed: ${it.message ?: it}")
+        withContext(Dispatchers.Main.immediate) {
+          toast(str(R.string.settings_energy_saver_save_failed))
+        }
+        fetchEnergySaverState()
+      }
+      _appUpdate.update { it.copy(energySaver = state, energySaverBusy = false) }
+      if (success) {
+        withContext(Dispatchers.Main.immediate) {
+          toast(str(R.string.settings_energy_saver_saved))
+        }
+      }
+    }
+  }
+
+  fun setAdvancedDaemonSetting(key: String, enabled: Boolean) {
+    val safeKey = key.trim()
+    _appUpdate.update { current ->
+      when (safeKey) {
+        "selinux_permissive_enabled" -> current.copy(selinuxPermissiveEnabled = enabled)
+        "ip_forward_enabled" -> current.copy(ipForwardEnabled = enabled)
+        "tproxy_enabled" -> current.copy(tproxyEnabled = enabled)
+        else -> current
+      }
+    }
+
+    launchIO {
+      val applied = runCatching {
+        when (safeKey) {
+          "selinux_permissive_enabled" -> api.setAdvancedSettings(selinuxPermissiveEnabled = enabled)
+          "ip_forward_enabled" -> api.setAdvancedSettings(ipForwardEnabled = enabled)
+          "tproxy_enabled" -> api.setAdvancedSettings(tproxyEnabled = enabled)
+          else -> api.getDaemonSettings()
+        }
+      }.getOrElse {
+        log("ERR", "advanced setting failed: ${it.message ?: it}")
+        withContext(Dispatchers.Main.immediate) {
+          toast(str(R.string.settings_advanced_save_failed))
+        }
+        refreshDaemonSettings()
+        return@launchIO
+      }
+      _appUpdate.update { current ->
+        current.copy(
+          protectorMode = applied.protectorMode,
+          hotspotT2sEnabled = applied.hotspotT2sEnabled,
+          hotspotMode = applied.hotspotMode,
+          hotspotProgram = applied.hotspotProgram,
+          hotspotProfile = applied.hotspotProfile,
+          hotspotT2sTarget = applied.hotspotT2sTarget,
+          hotspotT2sSingboxProfile = applied.hotspotT2sSingboxProfile,
+          hotspotT2sWireproxyProfile = applied.hotspotT2sWireproxyProfile,
+          hotspotT2sCaptureAll = applied.hotspotT2sCaptureAll,
+          selinuxPermissiveEnabled = applied.selinuxPermissiveEnabled,
+          ipForwardEnabled = applied.ipForwardEnabled,
+          tproxyEnabled = applied.tproxyEnabled,
+        )
+      }
+      withContext(Dispatchers.Main.immediate) {
+        toast(str(R.string.settings_advanced_saved))
+      }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun syncLsposedHidePreferences(enabled: Boolean, content: String) {
+    if (RemoteControlCenter.target.value != null) return
+    val packages = content
+      .lineSequence()
+      .map { it.substringBefore('#').trim() }
+      .filter { it.isNotEmpty() && it != BuildConfig.APPLICATION_ID }
+      .distinct()
+      .toList()
+    val app = getApplication<Application>()
+    val pm = app.packageManager
+    val uids = packages.mapNotNull { pkg ->
+      runCatching {
+        if (Build.VERSION.SDK_INT >= 33) {
+          pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0)).uid
+        } else {
+          pm.getApplicationInfo(pkg, 0).uid
+        }
+      }.getOrNull()
+    }.map { it.toString() }.toSet()
+
+    val prefs = runCatching {
+      app.getSharedPreferences(LSPOSED_HIDE_PREFS_NAME, Context.MODE_WORLD_READABLE)
+    }.getOrElse { err ->
+      log("WARN", "LSPosed hide prefs world-readable open failed: ${err.message ?: err}")
+      app.getSharedPreferences(LSPOSED_HIDE_PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    prefs.edit()
+      .putBoolean(LSPOSED_HIDE_PREF_ENABLED, enabled)
+      .putStringSet(LSPOSED_HIDE_PREF_PACKAGES, packages.toSet())
+      .putStringSet(LSPOSED_HIDE_PREF_UIDS, uids)
+      .putLong(LSPOSED_HIDE_PREF_UPDATED_AT, System.currentTimeMillis())
+      .apply()
+    log("OK", "LSPosed hide prefs synced: enabled=$enabled packages=${packages.size} uids=${uids.size}")
+  }
+
+  private suspend fun fetchProxyInfoState(): ApiModels.ProxyInfoState {
+    val base = runCatching { api.getProxyInfo() }.getOrDefault(ApiModels.ProxyInfoState())
+    val apps = base.appsContent.ifBlank {
+      runCatching { api.getProxyInfoApps() }.getOrDefault("")
+    }
+    return base.copy(appsContent = apps)
+  }
+
+  private suspend fun fetchHidingStatus(): ApiModels.HidingStatus {
+    return runCatching { api.getHidingStatus() }.getOrDefault(ApiModels.HidingStatus())
+  }
+
+  private suspend fun fetchBlockedQuicState(): ApiModels.ProxyInfoState {
+    val base = runCatching { api.getBlockedQuic() }.getOrDefault(ApiModels.ProxyInfoState())
+    val apps = base.appsContent.ifBlank {
+      runCatching { api.getBlockedQuicApps() }.getOrDefault("")
+    }
+    return base.copy(appsContent = apps)
+  }
+
+
+  fun refreshProxyInfo() {
+    launchIO {
+      _appUpdate.update { it.copy(proxyInfoBusy = true) }
+      val state = runCatching { fetchProxyInfoState() }.getOrElse {
+        log("ERR", "proxyInfo refresh failed: ${it.message ?: it}")
+        ApiModels.ProxyInfoState(
+          enabled = _appUpdate.value.proxyInfoEnabled,
+          appsContent = _appUpdate.value.proxyInfoAppsContent,
+          active = false,
+        )
+      }
+      val hiding = fetchHidingStatus()
+      _appUpdate.update {
+        it.copy(
+          proxyInfoEnabled = state.enabled,
+          proxyInfoAppsContent = state.appsContent,
+          proxyInfoBusy = false,
+          hidingStatus = hiding,
+        )
+      }
+      syncLsposedHidePreferences(state.enabled, state.appsContent)
+    }
+  }
+
+
+  fun refreshBlockedQuic() {
+    launchIO {
+      _appUpdate.update { it.copy(blockedQuicBusy = true) }
+      val state = runCatching { fetchBlockedQuicState() }.getOrElse {
+        log("ERR", "blockedQuic refresh failed: ${it.message ?: it}")
+        ApiModels.ProxyInfoState(
+          enabled = _appUpdate.value.blockedQuicEnabled,
+          appsContent = _appUpdate.value.blockedQuicAppsContent,
+          active = false,
+        )
+      }
+      _appUpdate.update {
+        it.copy(
+          blockedQuicEnabled = state.enabled,
+          blockedQuicAppsContent = state.appsContent,
+          blockedQuicBusy = false,
+        )
+      }
+    }
+  }
+
+  fun loadAppAssignments(onDone: (ApiModels.AppAssignmentsState?) -> Unit) {
+    launchIO {
+      val data = runCatching { api.getAppAssignments() }.getOrElse {
+        log("ERR", "app assignments load failed: ${it.message ?: it}")
+        null
+      }
+      withContext(Dispatchers.Main.immediate) { onDone(data) }
+    }
   }
 
   fun requestUnknownSourcesPermission() {
@@ -9336,6 +10373,26 @@ fun applyProfileHostlists(programId: String, profile: String, hostlists: List<St
   }
 
   fun onUnknownSourcesPermissionResult(granted: Boolean) {
+    val fullRootFallbackPath = pendingFullRootFallbackApkPath
+    if (!fullRootFallbackPath.isNullOrBlank()) {
+      pendingFullRootFallbackApkPath = null
+      val apk = File(fullRootFallbackPath)
+      if (granted && apk.isFile && apk.length() > 0L) {
+        _appUpdateEvents.tryEmit(AppUpdateEvent.InstallApk(fullRootFallbackPath))
+      } else {
+        apk.delete()
+        _setup.update {
+          it.copy(
+            showOnlineModuleVersionMismatchDialog = true,
+            onlineModuleFullApkDownloading = false,
+            onlineModuleFullApkDownloadPercent = 0,
+            onlineModuleFullApkError = str(R.string.permission_required_body),
+          )
+        }
+      }
+      return
+    }
+
     val releaseUrl = _appUpdate.value.releaseHtmlUrl ?: "https://github.com/aneek0/ZDT-D/releases"
     val path = _appUpdate.value.downloadedPath
     _appUpdate.update { it.copy(needsUnknownSourcesPermission = false) }
