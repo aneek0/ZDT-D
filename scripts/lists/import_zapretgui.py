@@ -6,11 +6,14 @@ preset-referenced blobs/lua/lists and re-installs the result into
 module_template/strategic/. Re-runnable: a later upstream release is the same
 command again.
 
-Usage:
   python3 scripts/lists/import_zapretgui.py <dist_dir> [--dry-run]
+  python3 scripts/lists/import_zapretgui.py --fetch [TAG] [--dry-run]
 
-  <dist_dir>  unpacked zapretgui distribution (the installer's install dir):
-              expects <dist>/presets/winws2_builtin/*.txt, <dist>/bin,
+  --fetch [TAG]  download the zapretgui AppImage release (latest, or a given
+                 Forgejo tag like 21.1.7.315), verify its sha256, --appimage-
+                 extract and stage a wine-layout dist automatically. Requires
+                 network; cached in /tmp/zapretgui-fetch/<tag>/. Without
+                 --fetch, <dist_dir> is the unpacked distribution:
               <dist>/lua, <dist>/lists/base. On Linux the installer
               (Zapret2Setup_*.exe, Inno Setup) extracts cleanly under wine:
                 WINEPREFIX=/tmp/winepfx wine Zapret2Setup_DEV_x.exe /VERYSILENT \
@@ -36,19 +39,36 @@ Preserved, never overwritten (fork-owned content):
   - list/other.txt (user sites + DoH resolvers, see c034273/9e44195)
   - every file in strategic/list, lua, bin NOT referenced by the presets
     (first-ban nfqws data, hostlist-auto files, ipset/app hostlists stay).
+
+Auto-fetch (--fetch):
+  1. GET api/v1/repos/zapretdiscordyoutube/zapretgui/releases (Forgejo) —
+     newest release, or the tag named on the command line.
+  2. Download zapretgui-<tag>-x86_64.AppImage + .sha256 into the cache dir.
+  3. Verify sha256; extract with --appimage-extract.
+  4. Stage dist: presets/bin/lua/list symlinks, lists/base -> AppImage lists/
+     (AppImage ships a FLAT lists/, the import expects the installer's
+     lists/base layout; absolute symlinks — relative ones don't resolve).
+  The cached tag is reused if already extracted and verified.
 """
+
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import re
 import shutil
 import sys
+import urllib.request
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 STRATEGIC = REPO / "module_template" / "strategic"
 NFQWS2_DIR = STRATEGIC / "strategicvar" / "nfqws2"
 DEVICE_STRATEGIC = "/data/adb/modules/ZDT-D/strategic"
+
+FORGEJO_API = "https://azbiurrcqo.zapret.moe/api/v1/repos/zapretdiscordyoutube/zapretgui/releases"
+CACHE_ROOT = Path("/tmp/zapretgui-fetch")
 
 FORK_HEADER = [
     "# NFQWS2_TCP_PKT_OUT=20",
@@ -154,17 +174,87 @@ def copy_if_changed(src: Path, dst: Path, dry: bool) -> bool:
     return True
 
 
+def fetch_release(tag: str | None) -> Path:
+    """Download the latest (or given) AppImage release, extract, stage dist."""
+    import subprocess
+
+    api = FORGEJO_API + (f"?limit=1" if tag is None else "")
+    with urllib.request.urlopen(api) as r:
+        releases = json.load(r)
+    rel = releases[0]
+    release_tag = rel["tag_name"]
+    if tag is not None and release_tag != tag:
+        sys.exit(f"release {tag} not found (newest: {release_tag})")
+
+    cache = CACHE_ROOT / release_tag
+    staged = cache / "stage"
+    if (staged / "presets" / "winws2_builtin").is_dir():
+        print(f"cached release {release_tag}: {staged}")
+        return staged
+
+    appimage = next(
+        (a for a in rel["assets"] if a["name"] == f"zapretgui-{release_tag}-x86_64.AppImage"),
+        None,
+    )
+    sha_asset = next(
+        (a for a in rel["assets"] if a["name"] == f"zapretgui-{release_tag}-x86_64.AppImage.sha256"),
+        None,
+    )
+    if appimage is None or sha_asset is None:
+        sys.exit(f"AppImage assets missing in release {release_tag}")
+
+    cache.mkdir(parents=True, exist_ok=True)
+    img = cache / appimage["name"]
+    print(f"downloading {release_tag} AppImage ({appimage['size'] // 1024 // 1024} MiB)…")
+    urllib.request.urlretrieve(appimage["browser_download_url"], img)
+    sha_file = cache / sha_asset["name"]
+    urllib.request.urlretrieve(sha_asset["browser_download_url"], sha_file)
+    expected = sha_file.read_text().split()[0]
+    actual = hashlib.sha256(img.read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f"sha256 mismatch for {img.name}: {actual} != {expected}")
+
+    extract = cache / "squashfs-root"
+    shutil.rmtree(extract, ignore_errors=True)
+    img.chmod(0o755)
+    subprocess.run([str(img), "--appimage-extract"], cwd=cache, check=True,
+                   stdout=subprocess.DEVNULL)
+    root = extract / "zapretgui-root"
+
+    # Stage installer layout: AppImage ships a FLAT lists/, the import expects
+    # lists/base. Absolute symlinks — relative ones don't resolve from stage/.
+    staged.mkdir(parents=True)
+    for d in ("presets", "bin", "lua"):
+        (staged / d).symlink_to(root / d, target_is_directory=True)
+    (staged / "lists").mkdir()
+    (staged / "lists" / "base").symlink_to(root / "lists", target_is_directory=True)
+    print(f"staged {release_tag}: {staged}")
+    return staged
+
+
 def main() -> None:
+
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("dist_dir", type=Path, help="unpacked zapretgui dist (Dev dir)")
+    ap.add_argument("--fetch", nargs="?", const="latest", metavar="TAG",
+                    help="auto-fetch latest (or given) zapretgui AppImage release")
+    ap.add_argument("dist_dir", type=Path, nargs="?",
+                    help="unpacked zapretgui dist (Dev dir); optional with --fetch")
     ap.add_argument("--dry-run", action="store_true", help="report, change nothing")
     args = ap.parse_args()
     dry = args.dry_run
 
-    presets_dir = args.dist_dir / "presets" / "winws2_builtin"
-    dist_bin = args.dist_dir / "bin"
-    dist_lua = args.dist_dir / "lua"
-    dist_lists = args.dist_dir / "lists" / "base"
+    if args.fetch:
+        dist = fetch_release(None if args.fetch == "latest" else args.fetch)
+    elif args.dist_dir:
+        dist = args.dist_dir
+    else:
+        sys.exit("either --fetch or dist_dir is required")
+
+    dist_bin = dist / "bin"
+    dist_lua = dist / "lua"
+    dist_lists = dist / "lists" / "base"
+    presets_dir = dist / "presets" / "winws2_builtin"
+
     for d, what in (
         (presets_dir, "presets/winws2_builtin"),
         (dist_bin, "bin"),
@@ -181,7 +271,6 @@ def main() -> None:
     converted: dict[str, str] = {}
     for src in sources:
         converted[src.name] = convert_preset(src.read_text(encoding="utf-8"), src.name)
-
     refs_lua: set[str] = set()
     refs_bin: set[str] = set()
     refs_list: set[str] = set()

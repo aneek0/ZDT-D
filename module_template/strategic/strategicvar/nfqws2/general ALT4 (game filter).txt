@@ -1,5 +1,5 @@
 # Preset: general ALT4 (game filter)
-# BuiltinVersion: 2.45
+# BuiltinVersion: 2.47
 # IconColor: #67d1e4ff
 # NFQWS2_TCP_PKT_OUT=20
 # NFQWS2_TCP_PKT_IN=10

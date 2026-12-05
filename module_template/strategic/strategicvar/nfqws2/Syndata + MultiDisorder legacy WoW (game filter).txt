@@ -1,5 +1,5 @@
 # Preset: Syndata + MultiDisorder legacy WoW (game filter)
-# BuiltinVersion: 2.45
+# BuiltinVersion: 2.47
 # IconColor: #a8c5ff
 # NFQWS2_TCP_PKT_OUT=20
 # NFQWS2_TCP_PKT_IN=10

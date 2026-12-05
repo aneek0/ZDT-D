@@ -319,7 +319,7 @@ private fun AnalysisToolsEntryCard(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 2.dp)
-      .heightIn(min = if (compact) 64.dp else 70.dp)
+      .heightIn(min = if (compact) 61.dp else 67.dp)
       .then(if (entryFocusRequester != null) Modifier.focusRequester(entryFocusRequester) else Modifier)
       .then(
         if (navFocusRequester != null) Modifier.focusProperties { right = navFocusRequester } else Modifier,
@@ -384,7 +384,7 @@ private fun OptionalToolsEntryCard(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 2.dp)
-      .heightIn(min = if (compact) 64.dp else 70.dp)
+      .heightIn(min = if (compact) 61.dp else 67.dp)
       .then(if (entryFocusRequester != null) Modifier.focusRequester(entryFocusRequester) else Modifier)
       .then(
         if (navFocusRequester != null) Modifier.focusProperties { right = navFocusRequester } else Modifier,
@@ -457,7 +457,7 @@ private fun VpsServersEntryCard(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 2.dp)
-      .heightIn(min = if (compact) 64.dp else 70.dp)
+      .heightIn(min = if (compact) 61.dp else 67.dp)
       .tvFocusHighlight(RoundedCornerShape(18.dp)),
     shape = RoundedCornerShape(18.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -522,7 +522,7 @@ private fun SubscriptionsEntryCard(
     modifier = Modifier
       .fillMaxWidth()
       .padding(horizontal = if (compact) 8.dp else 12.dp, vertical = 2.dp)
-      .heightIn(min = if (compact) 64.dp else 70.dp)
+      .heightIn(min = if (compact) 61.dp else 67.dp)
       .tvFocusHighlight(RoundedCornerShape(18.dp)),
     shape = RoundedCornerShape(18.dp),
     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
