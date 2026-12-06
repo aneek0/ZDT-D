@@ -3766,7 +3766,6 @@ jobs:
             cp -f "$src" "$MODULE_BUILD_DIR/prebuilt/bin/arm64-v8a/$bin"
             chmod 755 "$MODULE_BUILD_DIR/prebuilt/bin/arm64-v8a/$bin"
           done
-          done
 
           # blockcheckw ships from the repo prebuilt copy — it is built from
           # the aneek0/blockcheckw fork, not from this repo's crates.

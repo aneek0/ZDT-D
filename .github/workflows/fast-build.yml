@@ -515,9 +515,12 @@ jobs:
           cp -f "$MODULE_DIR/module.prop" out/module/module.prop
           rm -rf "$MODULE_DIR/zygisk" "$MODULE_DIR/bin" "$MODULE_DIR/prebuilt" "$MODULE_DIR/verify_sum"
           mkdir -p "$MODULE_DIR/prebuilt/bin/arm64-v8a"
-          # Fresh daemon: artifact > nothing (fast-build always built it)
-          test -s out/artifacts/zdtd/zdtd || { echo "::error::fresh zdtd artifact missing"; exit 1; }
-          cp out/artifacts/zdtd/zdtd "$MODULE_DIR/prebuilt/bin/arm64-v8a/zdtd"
+          # Fresh daemon: artifact > committed prebuilt (build_zdtd skips when no rust changes)
+          if [[ -s out/artifacts/zdtd/zdtd ]]; then
+            cp out/artifacts/zdtd/zdtd "$MODULE_DIR/prebuilt/bin/arm64-v8a/zdtd"
+          else
+            git show HEAD:prebuilt/bin/arm64-v8a/zdtd > "$MODULE_DIR/prebuilt/bin/arm64-v8a/zdtd"
+          fi
           chmod 755 "$MODULE_DIR/prebuilt/bin/arm64-v8a/zdtd"
           # verify_sum — required by verify.sh at install time
           mkdir -p "$MODULE_DIR/verify_sum/prebuilt/bin"
@@ -564,14 +567,20 @@ jobs:
           # dpi-detector APK asset: fresh artifact (build_zdtd-style jobs
           # always produce one; check_changes forces a rebuild if prebuilt is missing)
           mkdir -p application/app/build/generated/zdt-root-assets/main/dpi-detector/arm64-v8a
-          test -s out/artifacts/dpi-detector/arm64/dpi-detector || { echo "::error::fresh dpi-detector artifact missing"; exit 1; }
-          cp out/artifacts/dpi-detector/arm64/dpi-detector application/app/build/generated/zdt-root-assets/main/dpi-detector/arm64-v8a/dpi-detector
+          if [[ -s out/artifacts/dpi-detector/arm64/dpi-detector ]]; then
+            cp out/artifacts/dpi-detector/arm64/dpi-detector application/app/build/generated/zdt-root-assets/main/dpi-detector/arm64-v8a/dpi-detector
+          else
+            git show HEAD:prebuilt/bin/arm64-v8a/dpi-detector > application/app/build/generated/zdt-root-assets/main/dpi-detector/arm64-v8a/dpi-detector
+          fi
           chmod 755 application/app/build/generated/zdt-root-assets/main/dpi-detector/arm64-v8a/dpi-detector
 
           # nfqws-tester APK asset: fresh artifact (see dpi-detector note)
           mkdir -p application/app/build/generated/zdt-root-assets/main/nfqws-tester/arm64-v8a
-          test -s out/artifacts/nfqws-tester/arm64/nfqws-tester || { echo "::error::fresh nfqws-tester artifact missing"; exit 1; }
-          cp out/artifacts/nfqws-tester/arm64/nfqws-tester application/app/build/generated/zdt-root-assets/main/nfqws-tester/arm64-v8a/nfqws_tester
+          if [[ -s out/artifacts/nfqws-tester/arm64/nfqws-tester ]]; then
+            cp out/artifacts/nfqws-tester/arm64/nfqws-tester application/app/build/generated/zdt-root-assets/main/nfqws-tester/arm64-v8a/nfqws_tester
+          else
+            git show HEAD:prebuilt/bin/arm64-v8a/nfqws-tester > application/app/build/generated/zdt-root-assets/main/nfqws-tester/arm64-v8a/nfqws_tester
+          fi
           chmod 755 application/app/build/generated/zdt-root-assets/main/nfqws-tester/arm64-v8a/nfqws_tester
 
       - name: Build APK
