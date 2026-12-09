@@ -195,6 +195,11 @@
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 
+        <!-- Update validator reads this; fork has no flavors, so the value is literal (upstream uses ${zdtDistribution}). -->
+        <meta-data
+            android:name="com.android.zdtd.service.DISTRIBUTION"
+            android:value="bundled" />
+
         <service
             android:name=".diagnostics.blockcheck.BlockcheckScanService"
             android:exported="false"
