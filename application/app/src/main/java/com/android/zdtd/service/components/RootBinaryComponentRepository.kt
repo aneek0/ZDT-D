@@ -611,7 +611,8 @@ class RootBinaryComponentRepository(
   private fun quote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
 
   companion object {
-    private const val TECHNICAL_ASSETS_BASE = "https://github.com/aneek0/ZDT-D/releases/download/Technical_Assets"
+    // Fork Technical_Assets has no binaries; component archives stay on upstream by fork policy.
+    private const val TECHNICAL_ASSETS_BASE = "https://github.com/GAME-OVER-op/ZDT-D/releases/download/Technical_Assets"
     private const val MODULE_BIN_DIR = "/data/adb/modules/ZDT-D/bin"
     private const val COMPONENT_INFO_DIR = "/data/adb/ZDT-D/component-info"
     private const val MANIFEST_FILE = "manifest.json"
