@@ -159,7 +159,6 @@
     <string name="common_confirm_action">تأكيد الإجراء</string>
     <string name="common_continue">متابعة</string>
     <string name="common_reboot">إعادة التشغيل</string>
-    <string name="common_reboot_wait_fmt">يرجى الانتظار… (%1$d ث)</string>
     <string name="common_install">تثبيت</string>
     <string name="common_installing">جارٍ التثبيت…</string>
     <string name="common_error">خطأ</string>

@@ -159,7 +159,6 @@ Atualizar o módulo para o build incluído neste aplicativo?</string>
     <string name="common_confirm_action">Confirmar ação</string>
     <string name="common_continue">Continuar</string>
     <string name="common_reboot">Reiniciar</string>
-    <string name="common_reboot_wait_fmt">Aguarde… (%1$d s)</string>
     <string name="common_install">Instalar</string>
     <string name="common_installing">Instalando…</string>
     <string name="common_error">Erro</string>

@@ -159,7 +159,6 @@ Update the module to the build bundled with this app?</string>
     <string name="common_confirm_action">Confirm action</string>
     <string name="common_continue">Continue</string>
     <string name="common_reboot">Reboot</string>
-    <string name="common_reboot_wait_fmt">Please wait… (%1$d sec)</string>
     <string name="common_install">Install</string>
     <string name="common_installing">Installing…</string>
     <string name="common_error">Error</string>

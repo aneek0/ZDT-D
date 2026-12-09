@@ -159,7 +159,6 @@ Mettre à jour le module vers le build intégré à cette application ?</string>
     <string name="common_confirm_action">Confirmer l’action</string>
     <string name="common_continue">Continuer</string>
     <string name="common_reboot">Redémarrer</string>
-    <string name="common_reboot_wait_fmt">Veuillez patienter… (%1$d s)</string>
     <string name="common_install">Installer</string>
     <string name="common_installing">Installation…</string>
     <string name="common_error">Erreur</string>

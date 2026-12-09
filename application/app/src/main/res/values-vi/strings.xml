@@ -159,7 +159,6 @@ Cập nhật mô-đun lên bản dựng đi kèm ứng dụng này?</string>
     <string name="common_confirm_action">Xác nhận thao tác</string>
     <string name="common_continue">Tiếp tục</string>
     <string name="common_reboot">Khởi động lại</string>
-    <string name="common_reboot_wait_fmt">Vui lòng chờ… (%1$d giây)</string>
     <string name="common_install">Cài đặt</string>
     <string name="common_installing">Đang cài đặt…</string>
     <string name="common_error">Lỗi</string>

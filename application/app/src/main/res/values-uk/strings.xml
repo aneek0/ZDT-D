@@ -159,7 +159,6 @@
     <string name="common_confirm_action">Підтвердити дію</string>
     <string name="common_continue">Продовжити</string>
     <string name="common_reboot">Перезавантажити</string>
-    <string name="common_reboot_wait_fmt">Зачекайте… (%1$d с)</string>
     <string name="common_install">Встановити</string>
     <string name="common_installing">Встановлення…</string>
     <string name="common_error">Помилка</string>

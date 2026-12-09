@@ -159,7 +159,6 @@
     <string name="common_confirm_action">تأیید عملیات</string>
     <string name="common_continue">ادامه</string>
     <string name="common_reboot">راه‌اندازی مجدد</string>
-    <string name="common_reboot_wait_fmt">لطفاً صبر کنید… (%1$d ثانیه)</string>
     <string name="common_install">نصب</string>
     <string name="common_installing">در حال نصب…</string>
     <string name="common_error">خطا</string>

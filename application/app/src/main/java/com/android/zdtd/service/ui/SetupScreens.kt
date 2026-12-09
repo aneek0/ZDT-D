@@ -61,7 +61,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.delay
 import com.android.zdtd.service.BuildConfig
 import com.android.zdtd.service.InstallConflictUi
 import com.android.zdtd.service.components.RootBinaryComponentCatalog
@@ -818,8 +817,7 @@ fun RebootRequiredScreen(
         Spacer(Modifier.height(18.dp))
 
 
-        CooldownRebootButton(
-          activeKey = text.ifBlank { "reboot-required" },
+        RebootButton(
           onReboot = onReboot,
           modifier = Modifier.fillMaxWidth(),
         )
@@ -2133,8 +2131,7 @@ private fun InstallerActionCard(
                 title = stringResource(R.string.setup_module_installed_title),
                 body = stringResource(R.string.setup_module_installed_body),
               )
-              CooldownRebootButton(
-                activeKey = setup.installOk,
+              RebootButton(
                 onReboot = onReboot,
                 modifier = Modifier.fillMaxWidth(),
               )
@@ -2311,35 +2308,12 @@ private fun SetupPrimaryButton(
 }
 
 @Composable
-private fun CooldownRebootButton(
-  activeKey: Any?,
+private fun RebootButton(
   onReboot: () -> Unit,
   modifier: Modifier = Modifier,
-  seconds: Int = 10,
 ) {
-  var remaining by remember(activeKey) { mutableStateOf(seconds) }
-  LaunchedEffect(activeKey) {
-    remaining = seconds
-    while (remaining > 0) {
-      delay(1000)
-      remaining -= 1
-    }
-  }
-  val enabled = remaining <= 0
-  val alpha by animateFloatAsState(
-    targetValue = if (enabled) 1f else 0.58f,
-    animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing),
-    label = "reboot_button_cooldown_alpha",
-  )
-  Button(
-    onClick = onReboot,
-    enabled = enabled,
-    modifier = modifier.graphicsLayer { this.alpha = alpha },
-  ) {
-    Text(
-      if (enabled) stringResource(R.string.common_reboot)
-      else stringResource(R.string.common_reboot_wait_fmt, remaining),
-    )
+  Button(onClick = onReboot, modifier = modifier) {
+    Text(stringResource(R.string.common_reboot))
   }
 }
 

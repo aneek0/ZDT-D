@@ -159,7 +159,6 @@ Magisk가 변경 사항을 적용할 수 있도록 기기를 재부팅하세요.
     <string name="common_confirm_action">작업 확인</string>
     <string name="common_continue">계속</string>
     <string name="common_reboot">재부팅</string>
-    <string name="common_reboot_wait_fmt">잠시 기다려 주세요… (%1$d초)</string>
     <string name="common_install">설치</string>
     <string name="common_installing">설치 중…</string>
     <string name="common_error">오류</string>

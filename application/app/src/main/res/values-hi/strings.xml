@@ -159,7 +159,6 @@ Magisk द्वारा बदलाव लागू करने के ल�
     <string name="common_confirm_action">कार्रवाई की पुष्टि करें</string>
     <string name="common_continue">जारी रखें</string>
     <string name="common_reboot">रीबूट</string>
-    <string name="common_reboot_wait_fmt">कृपया प्रतीक्षा करें… (%1$d सेकंड)</string>
     <string name="common_install">इंस्टॉल करें</string>
     <string name="common_installing">इंस्टॉल हो रहा है…</string>
     <string name="common_error">त्रुटि</string>

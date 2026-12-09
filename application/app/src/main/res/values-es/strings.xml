@@ -159,7 +159,6 @@ Compilación disponible: %4$s v%5$s (versionCode=%6$s, compilación #%7$s).
     <string name="common_confirm_action">Confirmar acción</string>
     <string name="common_continue">Continuar</string>
     <string name="common_reboot">Reiniciar</string>
-    <string name="common_reboot_wait_fmt">Espera… (%1$d s)</string>
     <string name="common_install">Instalar</string>
     <string name="common_installing">Instalando…</string>
     <string name="common_error">Error</string>

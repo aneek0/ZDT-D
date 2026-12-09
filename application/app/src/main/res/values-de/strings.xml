@@ -159,7 +159,6 @@ Modul auf den in dieser App enthaltenen Build aktualisieren?</string>
     <string name="common_confirm_action">Aktion bestätigen</string>
     <string name="common_continue">Fortfahren</string>
     <string name="common_reboot">Neustart</string>
-    <string name="common_reboot_wait_fmt">Bitte warten… (%1$d Sek.)</string>
     <string name="common_install">Installieren</string>
     <string name="common_installing">Installation…</string>
     <string name="common_error">Fehler</string>

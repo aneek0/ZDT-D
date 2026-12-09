@@ -482,7 +482,6 @@
     <string name="common_confirm_action">Подтвердите действие</string>
     <string name="common_continue">Продолжить</string>
     <string name="common_reboot">Перезагрузить</string>
-    <string name="common_reboot_wait_fmt">Подождите… (%1$d сек)</string>
     <string name="common_install">Установить</string>
     <string name="common_installing">Установка…</string><string name="common_in_progress">Выполняется…</string>
     <string name="common_finish">Завершить</string>
