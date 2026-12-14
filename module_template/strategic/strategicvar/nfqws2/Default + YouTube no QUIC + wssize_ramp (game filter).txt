@@ -140,6 +140,16 @@
 
 --new
 
+--name=YouTube · видео (ipset)
+--filter-tcp=80,443
+--ipset=/data/adb/modules/ZDT-D/strategic/list/ipset-youtube.txt
+--out-range=a
+--lua-desync=wssize_ramp:wsize=1:scale=1
+--out-range=-d8
+--lua-desync=multisplit:pos=1,host+2,sld+2,sld+5,sniext+1,sniext+2,endhost-2:seqovl=1
+
+--new
+
 --name=YouTube · видео (googlevideo.com)
 --filter-tcp=80,443
 --hostlist=/data/adb/modules/ZDT-D/strategic/list/googlevideo.txt
